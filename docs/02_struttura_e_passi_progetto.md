@@ -38,7 +38,7 @@ Le varianti in float delle versioni CUDA si ottengono dallo stesso sorgente con 
 | file | contenuto |
 |---|---|
 | `comuni/generazione_serie.h` | `SEED_BASE`, strutture `Header`, `Meta`, `Rng`, generatore casuale, `pacf_to_phi`, `generazione_serie`, `generazione_rw`, `scrittura_file`, `lettura_file`, `lettura_meta`, `replica` (copia in memoria le serie del file fino a M) |
-| `comuni/adf.h` | template sul tipo dei dati (double o float): `adf_tau`, `adf_tau_trasp` (layout `[t][serie]`), somme `SommeADF<T>`, `tau_data_somma`; `scelta_d`, `scritture_adf`, `scritture_quantili` (vedi `04_pseudocodice_adf_seriale.md`) |
+| `comuni/adf.h` | template sul tipo dei dati (double o float): `adf_tau`, `adf_tau_trasp` (layout `[t][serie]`), somme `SommeADF<T>`, `tau_data_somma`; `scelta_d`, `scritture_adf`, `scritture_quantili` |
 | `comuni/identificazione.h` | passi 2 e 3, `__host__ __device__`: `valore_w`, `autocovarianze` (parametro `passo` per il layout trasposto), `durbin_levinson`, `scelta_p` (AIC e BIC), `identifica`; sulla CPU `Accumulatori`, `registra`, `somma_contatori`, `scrivi_tabella_p`, `scrivi_errore_phi`, `scrivi_identificazione` (vedi `06_identificazione.md`) |
 | `comuni/salvataggio_tempi.h` | `REP`, `now_sec()` (orologio a muro con `clock_gettime(CLOCK_MONOTONIC)`) e `salva_tempo()` (una riga di CSV in append) |
 | `comuni/cuda_check.h` | controllo errori CUDA (`HANDLE_ERROR`, `checkCUDAError`) e `elapsed` per gli eventi: da `esercizi_classe/common.h` |
@@ -63,7 +63,7 @@ Le varianti in float delle versioni CUDA si ottengono dallo stesso sorgente con 
 | `A2_stazionario.cu` | `analisi_adf_A2[_float]` | come A1, con dati trasposti in `[t][serie]` sull'host e `adf_tau_trasp` (accessi coalesced); tempo della trasposta salvato a parte |
 | `A3_stazionario.cu` | `analisi_adf_A3[_float]` | trasposta sulla GPU con tile in shared memory, poi il kernel di A2 |
 | `A4_stazionario.cu` | `analisi_adf_A4[_float]` | come A3 con memoria pinned (`cudaHostAlloc`) e grid-stride loop in entrambi i kernel (`trasposta_gpu.h`); copia H→D misurata a parte |
-| `monte_carlo_rw.cpp` | `monte_carlo_rw` | quantili di τ₀ e tasso di rifiuto sui random walk (vedi `04_pseudocodice_adf_seriale.md`, sezione 6) |
+| `monte_carlo_rw.cpp` | `monte_carlo_rw` | quantili di τ₀ e tasso di rifiuto sui random walk  |
 
 **Modulo B: procedura completa, passi 1-3 (`modulo_B/`)**, dettagli in `06_identificazione.md` e `report_statistici/prestazioni-modulo-B.Rmd`
 

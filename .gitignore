@@ -6,7 +6,6 @@ gen_omp
 gen_rw
 monte_carlo_rw
 *.bin
-materiale_scolastico/
 dataset_serie_generate/
 dataset_serie_generate_openmp/
 dataset_serie_generate_rw/
@@ -19,8 +18,6 @@ analisi_adf_A1
 analisi_adf_A2
 analisi_adf_A3
 analisi_adf_A4
-conteggi_adf/
-risultati_tempi/
 analisi_adf_A1_float
 analisi_adf_A2_float
 analisi_adf_A3_float

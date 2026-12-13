@@ -105,9 +105,8 @@ per ogni n, per ogni serie i:
     se i < 20: salva gamma, pacf, p̂, φ̂ per il confronto con R
 ```
 
-Il tempo misurato comprende tutta la pipeline per serie (ADF + autocovarianze + Durbin-Levinson): è ciò che si parallelizzerà.
+Il tempo misurato comprende tutta la pipeline per serie (ADF + autocovarianze + Durbin-Levinson): è ciò che si parallelizza.
 
-Uscite (nomi da confermare quando si scrive il codice):
 
 | file | contenuto |
 |---|---|
@@ -115,41 +114,6 @@ Uscite (nomi da confermare quando si scrive il codice):
 | `conteggi_p/errore_phi_seriale_M{M}.csv` | `n,p,d,d_usato,criterio,corrette,err_medio`: errore medio dei coefficienti sulle serie con p̂ = p |
 | `conteggi_p/identificazione_seriale_M{M}.csv` | prime 20 serie per n: `n,serie,p,d,d_hat,gamma0…gamma10,pacf1…pacf10,p_aic,p_bic,phi_aic1…10,phi_bic1…10` (%.17g) |
 | `risultati_tempi/B0_identificazione_seriale_M{M}.csv` | tempi, stesso formato degli A0 |
-
-## 7. Verifiche
-
-**Test unitari** (`test/test_identificazione.cpp`):
-
-1. `autocovarianze` su x = {1, 2, 3, 4}, d = 0: media 2.5, γ₀ = 1.25, γ₁ = 0.3125. Con d = 1 la serie differenziata è costante: deve restituire −1.
-2. Durbin-Levinson su un AR(1) teorico, φ = 0.6, γ_k = φ^k / (1 − φ²): φ_11 = 0.6, φ_kk = 0 per k ≥ 2, σ²_k = 1 per k ≥ 1 (tolleranza 10⁻¹²).
-3. Coerenza con il generatore: PACF (0.5, 0.4) → `pacf_to_phi` → φ = (0.3, 0.4); autocorrelazioni teoriche dell'AR(2)
-   (ρ₁ = φ₁/(1 − φ₂), ρ_k = φ₁ρ_{k−1} + φ₂ρ_{k−2}) → Durbin-Levinson deve ridare PACF (0.5, 0.4, 0, …) e φ = (0.3, 0.4).
-
-**Confronto con R** (`report_statistici/confronto-identificazione.Rmd`) sulle prime 20 serie per n, sulla serie differenziata d̂ volte:
-
-| quantità | R | tolleranza |
-|---|---|---|
-| γ̂_0..γ̂_10 | `acf(w, lag.max = 10, type = "covariance", demean = TRUE)$acf` | 10⁻⁹ relativa |
-| PACF | `ar(w, aic = TRUE, order.max = 10, method = "yule-walker", demean = TRUE)$partialacf` | 10⁻⁹ |
-| p̂ AIC | `$order` dello stesso `ar` | uguale |
-| φ̂ AIC | `$ar` | 10⁻⁹ |
-| p̂ BIC | dalle differenze `$aic` di R: BIC(k) − BIC(k₀) = AIC(k) − AIC(k₀) − 2(k − k₀) + (k − k₀)·log N | uguale |
-
-R calcola l'AIC come N·log σ²_k + 2k + 2 (costante per la media) e lo riporta come differenza dal minimo: la scelta coincide.
-
-## 8. Parallelizzazione (dopo il seriale)
-
-| parte | costo per serie | parallelismo |
-|---|---|---|
-| ADF + autocovarianze | O(n · 11) | tra serie; dentro la serie solo con riduzioni (L1-L4, serie lunghe) |
-| Durbin-Levinson, AIC/BIC | O(p_max²) ≈ 100 operazioni | solo tra serie: la ricorsione in k è sequenziale |
-
-- **OpenMP:** `parallel for` sulle serie, reduction sui conteggi (come A0).
-- **CUDA:** un thread per serie, layout `[t][serie]` (coalesced, come A2), finestra scorrevole di 10 valori e 11 accumulatori in registri:
-  da misurare l'effetto sull'occupazione. Possibile fusione con l'ADF in un solo kernel (una lettura della serie), con il problema che d̂
-  si conosce solo alla fine della passata dell'ADF.
-- **Divergenza:** d diverso tra le serie di un warp; si evita con w(t) = x[t+d] − d·x[t+d−1] senza `if` nel ciclo.
-- Validazione: tabella di p̂ identica al seriale in double; in float si misurano le differenze, come per l'ADF.
 
 ## 9. Versione OpenMP `modulo_B/B0_identificazione_openmp.cpp`
 
@@ -519,8 +483,6 @@ nvprof -i /tmp/b6_stream.nvprof --print-gpu-trace --csv --normalized-time-unit m
 ```
 
 I tempi presi sotto profiler non si usano per le misure.
-
-I comandi completi per rilanciare le misure di B6 (e B7) sono in `07_comandi.md`.
 
 ### 14.4 Risultati (un lancio del 10/12; dettagli in `prestazioni-modulo-B.Rmd`, sezione 9)
 

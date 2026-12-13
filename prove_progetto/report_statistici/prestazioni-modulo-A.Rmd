@@ -743,7 +743,7 @@ I dati si copiano sulla GPU nel layout del file `[serie][t]`; un kernel a tile $
 `tile[32][33]`, e `__syncthreads()` fra lettura e scrittura) li traspone in `[t][serie]`, poi il kernel ADF è quello di A2.
 Tre tempi: **trasposta**, **kernel** (solo ADF) e **totale** (copia H→D + trasposta + ADF + copia D→H). Griglia 2D, una tile per blocco:
 la forma della griglia è solo una scelta di leggibilità, la coalescenza dipende da quali indirizzi toccano i thread di un warp
-(`docs/05_prestazioni_modulo_A.md`, §6.2). Correttezza: τ entro tolleranza e tabella di $\hat d$ identica ad A2, in double e in float.
+(vedi A2). Correttezza: τ entro tolleranza e tabella di $\hat d$ identica ad A2, in double e in float.
 
 **Confronto onesto**: tutte le versioni partono dai dati sull'host nel layout del file. A2 riportato finora escludeva la trasposta sull'host;
 qui gliela si somma. A2 misura la trasposta sull'host a ogni ripetizione (righe `A2_trasp_host` del CSV, orologio della CPU, buffer di destinazione
@@ -884,7 +884,7 @@ Stessi kernel di A3 con due cambiamenti:
   e riempire il buffer pinned (`A4_alloc_pinned`, orologio della CPU, fuori dal ciclo delle ripetizioni);
 - **grid-stride loop** in entrambi i kernel: la griglia ha una dimensione fissa e ogni blocco elabora più serie (ADF) o più tile (trasposta).
   Nella trasposta serve una **seconda `__syncthreads()`** alla fine di ogni giro, perché la stessa tile in shared memory si riusa
-  (`docs/05_prestazioni_modulo_A.md`, §7.3; `racecheck`: 0 hazard con la barriera, 88 senza).
+  (`docs/05_prestazioni_modulo_A.md`, §3; `racecheck`: 0 hazard con la barriera, 88 senza).
 
 Correttezza: tabelle di $\hat d$ identiche ad A3 in double e in float, validazione in double a 0; con griglia forzata a 2 × 2 e $M = 10\,007$
 stessi risultati, `memcheck` e `racecheck` senza errori.

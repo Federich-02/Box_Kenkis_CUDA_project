@@ -1059,5 +1059,5 @@ double (B4) costano più di quanto fanno risparmiare.
 
 # Appendice: compilazione ed esecuzione
 
-Il file `prove_progetto/COMANDI.md` raccoglie i comandi per compilare tutto, generare il dataset, lanciare ogni versione e rigenerare i report.
+Il file `docs/COMANDI.md` raccoglie i comandi per compilare tutto, generare il dataset, lanciare ogni versione e rigenerare i report.
 

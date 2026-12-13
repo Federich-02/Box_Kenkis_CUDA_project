@@ -19,14 +19,3 @@ Gli argomenti delle funzioni di R e statsmodels vanno controllati nella document
 Il passo 2 nello pseudocodice classico è visivo ("osservare i ritardi in cui ACF e PACF si tagliano"): la versione automatica è la selezione con AIC e BIC, ed è l'unica implementata.
 
 Formule: `σ²_0 = γ̂_0`, `σ²_p = σ²_{p−1}·(1 − φ̂_pp²)`, `AIC(p) = n·log σ²_p + 2p`, `BIC(p) = n·log σ²_p + p·log n`. Le autocovarianze hanno divisore n.
-
-## 2. Pipeline batch (livello 2)
-
-Su M serie con ordine vero noto (dataset `ar_M{M}_n{n}.bin` + `.meta`):
-
-1. ADF (k = 0) su ogni serie: τ₀ sulla serie e τ₁ sulla serie differenziata si calcolano nella stessa passata (10 somme); d̂ = 0 se τ₀ < critico, altrimenti 1 se τ₁ < critico, altrimenti ≥ 2 (segnalato). Nel dataset d ∈ {0, 1}: d = 2 è un'estensione.
-2. ACF fino al lag 10 sulla serie al livello d scelto.
-3. Durbin-Levinson (un thread per serie, p_max fissato a compile time) con AIC e BIC.
-4. Scelta di p; facoltativamente Ljung-Box sui residui.
-5. Risultato statistico: **frazione di serie per cui si ritrovano d e p veri**, per classe (p, d) e per n, con AIC contro BIC. Attesi (ipotesi da verificare): nessuna sottostima di p, sovrastima più frequente con l'AIC; ADF con k = 0 distorto per tutte le classi d = 1 (ΔX autocorrelato già per p = 1) e mal specificato per d = 0 con p ≥ 2.
-   Per la parte su d il risultato del seriale c'è: d = 0 ritrovato nel 100% dei casi, d = 1 nel 66.5-81.0% (dettagli in `04_pseudocodice_adf_seriale.md`, sezione 5). La parte su p resta da fare: riportare la frazione di p ritrovato sia dato il d vero sia dato d̂, per separare l'errore dell'ADF da quello di AIC/BIC.

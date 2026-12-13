@@ -19,7 +19,7 @@ per compilare tutto, generare il dataset, lanciare ogni versione e rigenerare i 
 
 ## 1. Percorso minimo
 
-Per vedere il progetto funzionare dall'inizio alla versione finale:
+Si consiglia la lettura di tutto questo documento prima di procedere con l'esecuzione del progetto per evitare di incappare in qualche errore. In caso si volesse eseguire una prova rapida per vedere il progetto funzionare dall'inizio alla versione finale:
 
 ```bash
 cd prove_progetto
@@ -57,7 +57,7 @@ I programmi non creano le cartelle in cui scrivono. Vanno create una volta se no
 
 ```bash
 mkdir -p dataset_serie_generate dataset_serie_generate_openmp dataset_serie_generate_rw \
-         risultati_tempi conteggi_adf conteggi_p
+         risultati_tempi conteggi_adf conteggi_p dataset_adf20
 ```
 
 | cartella | contenuto |

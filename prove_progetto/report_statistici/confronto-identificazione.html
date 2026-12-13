@@ -11,7 +11,7 @@
 
 <meta name="author" content="Marinato Federico" />
 
-<meta name="date" content="2026-11-30" />
+<meta name="date" content="2026-12-13" />
 
 <title>Identificazione di p e stima Yule-Walker: versione seriale in C++ e confronto con R</title>
 
@@ -1482,7 +1482,7 @@ border-radius: 0px;
 <h1 class="title toc-ignore">Identificazione di p e stima Yule-Walker:
 versione seriale in C++ e confronto con R</h1>
 <h4 class="author">Marinato Federico</h4>
-<h4 class="date">2026-11-30</h4>
+<h4 class="date">2026-12-13</h4>
 
 </div>
 
@@ -2110,23 +2110,6 @@ totale e p + 1 (anche come quota degli errori)</caption>
 </tr>
 </tbody>
 </table>
-<p>Per d = 0 le curve con d stimato e d vero coincidono: l’ADF riconosce
-quasi sempre le serie stazionarie, quindi la scelta di p non ne risente.
-Il BIC ritrova l’ordine vero nel 93% delle serie a n = 128 e sopra il
-99% da n = 2048. L’AIC resta fermo intorno al 73% a ogni lunghezza. È la
-differenza teorica fra i due criteri: la penalità del BIC (k log N)
-cresce con la lunghezza e lo rende consistente, quella dell’AIC (2k) è
-costante. Quando l’AIC sbaglia, quasi sempre aggiunge ritardi inutili
-(sovrastima).</p>
-<p>Per d = 1 l’errore dell’ADF si propaga alla scelta di p. Con d vero
-le curve sono uguali a quelle di d = 0. Con d stimato il BIC scende
-intorno al 72% e l’AIC intorno al 54%. Quando l’ADF sceglie d̂ = 0 su una
-serie integrata, il modello AR viene stimato sui livelli e deve
-rappresentare anche la radice unitaria. Per farlo usa un ritardo in più,
-quindi p̂ = p + 1: è il 68% degli errori del BIC e il 41% di quelli
-dell’AIC, che ha anche la sua sovrastima propria. Il calo con d stimato
-non dipende dal criterio di scelta di p ma dall’identificazione di d
-(sezione 6 di confronto-adf-seriale.Rmd), e non si riduce con n.</p>
 </div>
 <div id="errore-dei-coefficienti" class="section level1">
 <h1>3. Errore dei coefficienti</h1>
@@ -2152,19 +2135,6 @@ ggplot(ep, aes(n, err_medio, colour = factor(p))) +
 <pre class="r"><code>pend &lt;- coef(lm(log(err_medio) ~ log(n), data = ep[ep$d_usato == &quot;vero&quot;, ]))[2]</code></pre>
 <p>Pendenza stimata (tutte le classi insieme, <span class="math inline">\(d\)</span> vero): -0.52, da confrontare con il
 valore teorico <span class="math inline">\(-0.5\)</span>.</p>
-<p>Sulle serie con p̂ = p l’errore medio dei coefficienti scende con la
-lunghezza, come previsto per lo stimatore di Yule-Walker. È consistente
-e la sua varianza è dell’ordine di 1/N, quindi l’errore decresce come
-1/√N. In scala doppia logaritmica la pendenza stimata è −0,52, vicina al
-valore teorico −0,5 (retta tratteggiata), e le curve dei diversi p sono
-quasi sovrapposte. Con d vero, o con d = 0, l’errore passa da circa 0,06
-a n = 128 a circa 0,006 a n = 8192.</p>
-<p>L’unica irregolarità è nel pannello d = 1 con d stimato a n grandi:
-per esempio p = 3 a n = 8192 ha errore 0,012 contro 0,007 con d vero.
-Probabilmente fra le serie con p̂ corretto ci sono anche serie con d̂ = 0
-sbagliato, stimate sui livelli, i cui coefficienti sono distorti perché
-assorbono la radice unitaria. È un’ipotesi non verificata: il CSV non
-separa le serie per d̂.</p>
 </div>
 <div id="riepilogo" class="section level1">
 <h1>4. Riepilogo</h1>

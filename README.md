@@ -12,4 +12,5 @@ stima AR (Yule-Walker) su molte serie temporali corte, in seriale, OpenMP e CUDA
 - **Approfondimenti** in `docs/`: generazione delle serie (`01`), struttura del progetto e versioni (`02`), passi di Box-Jenkins (`03`),
   prestazioni del modulo A (`05`), identificazione e versioni del modulo B (`06`).
 
-Il dataset (circa 1.3 GB) non è incluso: si rigenera con `gen_seriale`, come spiegato in `docs/COMANDI.md`.
+Il dataset completo (circa 1.3 GB) non è incluso: si rigenera con `gen_seriale`, come spiegato in `docs/COMANDI.md`. È incluso
+`prove_progetto/dataset_adf20/` (prime 20 serie per ogni n, 2.6 MB), sufficiente per i report di confronto con R.

@@ -11,7 +11,7 @@ output:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 library(ggplot2)
-dir.create("../grafici", showWarnings = FALSE)   #creazione cartella dove mettere i grafici
+dir.create("grafici", showWarnings = FALSE)   #creazione cartella dove mettere i grafici
 ```
 
 ## 0. A cosa serve questo documento
@@ -135,7 +135,7 @@ g1 <- ggplot(st, aes(x = threads, y = speedup, colour = factor(n), group = n)) +
   scale_colour_viridis_d() +
   labs(x = "Thread", y = "Speedup rispetto al seriale", colour = "n") +
   theme_minimal()
-ggsave("../grafici/speedup.png", g1, width = 7, height = 4.5, dpi = 200)
+ggsave("grafici/speedup.png", g1, width = 7, height = 4.5, dpi = 200)
 g1
 ```
 
@@ -173,7 +173,7 @@ g2 <- ggplot(omp, aes(x = factor(threads), y = tempo_s.media, fill = schedule)) 
   scale_fill_brewer(palette = "Set2") +
   labs(x = "Thread", y = "Tempo medio (s)", fill = "schedule") +
   theme_minimal()
-ggsave("../grafici/schedule.png", g2, width = 9, height = 6, dpi = 200)
+ggsave("grafici/schedule.png", g2, width = 9, height = 6, dpi = 200)
 g2
 ```
 
@@ -202,7 +202,7 @@ g3 <- ggplot(tutti, aes(x = n, y = tempo_s.media, colour = serie, group = serie)
   scale_colour_viridis_d(option = "D") +
   labs(x = "Lunghezza della serie n (scala log)", y = "Tempo medio (s, scala log)", colour = NULL) +
   theme_minimal()
-ggsave("../grafici/tempo_vs_n.png", g3, width = 7, height = 4.5, dpi = 200)
+ggsave("grafici/tempo_vs_n.png", g3, width = 7, height = 4.5, dpi = 200)
 g3
 ```
 

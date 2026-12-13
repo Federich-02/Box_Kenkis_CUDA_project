@@ -214,7 +214,12 @@ done
 ## 7. Report
 
 I report sono in `report_statistici/` e leggono i CSV prodotti sopra (cercano i file in `../risultati_tempi`, `../conteggi_adf`,
-`../conteggi_p`). Se un CSV manca, il report salta le parti che lo usano e lo segnala.
+`../conteggi_p`). Se un CSV manca, il report salta le parti che lo usano e lo segnala. I grafici si salvano in
+`report_statistici/grafici/`. La relazione usa una copia fissa delle sue immagini in `report_statistici/grafici/relazione/`, che il knit
+dei report non sovrascrive: per aggiornarla si copia a mano il nuovo `.png` in quella cartella.
+
+I due report di confronto con R (`confronto-*.Rmd`) leggono anche le serie (`.bin`): bastano le prime 20 serie per ogni $n$, già incluse
+in `prove_progetto/dataset_adf20/`, quindi funzionano anche senza generare il dataset completo.
 
 | report | contenuto | dati necessari |
 |---|---|---|
@@ -223,7 +228,7 @@ I report sono in `report_statistici/` e leggono i CSV prodotti sopra (cercano i 
 | `prestazioni-modulo-A.Rmd` | tempi e speedup di A0-A4 | programmi del §5 |
 | `confronto-identificazione.Rmd` | identificazione contro R (`acf`, `ar`), frequenza di $\hat p = p$ | `identificazione_seriale` |
 | `prestazioni-modulo-B.Rmd` | tempi e speedup di B0-B7 | programmi del §6 |
-| `relazione.Rmd` | relazione finale (PDF e HTML) | immagini in `report_statistici/grafici/` |
+| `relazione.Rmd` | relazione finale (PDF e HTML) | immagini in `report_statistici/grafici/relazione/` |
 
 Da RStudio: aprire il file e premere *Knit*. Da terminale, dentro `report_statistici/`:
 

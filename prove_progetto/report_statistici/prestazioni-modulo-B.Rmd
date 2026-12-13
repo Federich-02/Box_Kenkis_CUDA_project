@@ -11,7 +11,7 @@ output:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 library(ggplot2)
-dir.create("../grafici", showWarnings = FALSE)
+dir.create("grafici", showWarnings = FALSE)
 
 # cerca un file prima nella cartella indicata, poi in quella del documento
 trova <- function(cartella, nome) {
@@ -90,8 +90,7 @@ Il costo è lineare in $n$: il costo per campione è circa costante (15-20 ns, u
 $d = 1$ ogni valore di $w$ costa due letture: per questo una serie costa circa 6-7 volte il solo test ADF del modulo A (2.5-2.8 ns per campione).
 
 **Baseline.** Seriale e OpenMP sono stati lanciati nello stesso giro (02/12, sera): OpenMP con $T = 1$ costa 0.92-1.06 volte il seriale
-(tabella in sezione 2), quindi le due misure sono coerenti e gli speedup sul seriale si possono usare. Un lancio precedente del seriale
-(02/12, pomeriggio, 21-26 ns per campione) era disturbato ed è stato sostituito.
+(tabella in sezione 2), quindi le due misure sono coerenti e gli speedup sul seriale si possono usare.
 
 # 2. B0 OpenMP
 
@@ -135,7 +134,7 @@ g_omp <- ggplot(agg, aes(x = threads, y = speedup, colour = schedule)) +
   scale_x_continuous(breaks = THREADS) + expand_limits(y = 0) +
   labs(x = "thread T", y = "speedup sul seriale", colour = "schedule") +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/b0_speedup.png", g_omp, width = 9, height = 5.5, dpi = 200)
+ggsave("grafici/b0_speedup.png", g_omp, width = 9, height = 5.5, dpi = 200)
 g_omp
 ```
 
@@ -213,7 +212,7 @@ g_gpu <- ggplot(conf_k, aes(x = n, y = tempo * 1e3, colour = versione)) +
   scale_x_log10(breaks = ser$n) + scale_y_log10() +
   labs(x = "n (scala log)", y = "tempo mediano (ms, scala log)", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
-ggsave("../grafici/b_confronto_versioni.png", g_gpu, width = 9, height = 4.5, dpi = 200)
+ggsave("grafici/b_confronto_versioni.png", g_gpu, width = 9, height = 4.5, dpi = 200)
 g_gpu
 ```
 
@@ -223,7 +222,7 @@ g_ns <- ggplot(k, aes(x = n, y = ns_campione, colour = versione)) +
   scale_x_log10(breaks = ser$n) + expand_limits(y = 0) +
   labs(x = "n (scala log)", y = "kernel: ns per campione", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/b_kernel_ns_per_campione.png", g_ns, width = 7, height = 4.5, dpi = 200)
+ggsave("grafici/b_kernel_ns_per_campione.png", g_ns, width = 7, height = 4.5, dpi = 200)
 g_ns
 ```
 
@@ -287,9 +286,7 @@ knitr::kable(data.frame(x$n, x$trasp_double * 1e3, x$trasp_float * 1e3,
 di B2 float. Fra $n = 1024$ e $2048$ il suo tempo cresce di 6-8 volte a fronte di dati doppi (scritture a passo $M$; *ipotesi*: TLB, come in A2).
 Contando la trasposta, **B2 float batte OpenMP solo fino a $n = 1024$** (2.4-2.6 volte per $n \le 256$, 1.2 a $n = 1024$) e per $n \ge 2048$
 è circa 3 volte più lento (0.28-0.40); B2 double scende a 0.23-0.9 volte OpenMP. La conclusione "B2 float batte OpenMP anche con i trasferimenti"
-vale quindi **solo se i dati sono già in layout `[t][serie]`**. È il motivo concreto per A3 e B3: trasposta sulla GPU con memoria shared
-(lettura e scrittura coalesced), dopo la copia dei dati nel layout del file. Una trasposta a blocchi o in parallelo sull'host costerebbe meno
-di quella misurata qui, che è il ciclo ingenuo usato nel codice (non misurato).
+vale quindi **solo se i dati sono già in layout `[t][serie]`**.
 
 # 4. Precisione: double e float contro la CPU
 
@@ -437,7 +434,7 @@ g_b3 <- ggplot(pb3, aes(x = factor(n), y = ns, fill = parte)) +
   scale_fill_brewer(palette = "Set2") +
   labs(x = "n", y = "ns per campione (scala libera per riga)", fill = NULL, linetype = NULL) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/b3_parti_tempo.png", g_b3, width = 9, height = 6, dpi = 200)
+ggsave("grafici/b3_parti_tempo.png", g_b3, width = 9, height = 6, dpi = 200)
 g_b3
 ```
 
@@ -451,9 +448,7 @@ e il kernel costa quanto in B2.
 - **B3 è la prima versione double più veloce di OpenMP sul programma completo dai dati del file**: 1.0-1.6 volte `guided` $T = 12$
   (B2 con la trasposta sull'host: 0.23-0.9). In float 3.0-5.1 volte. Rispetto a B2 + trasposta sull'host B3 è 1.8-4.5 volte più veloce in double
   e 1.9-11 in float; rispetto a B2 senza trasposta 1.06-1.3.
-- **Rapporto (trasposta + kernel) / copia H→D sopra 1**: 2.7-3.2 in double, 1.3-1.6 in float (nel modulo A: 0.66-0.88 e 0.25-0.37). Secondo il criterio
-  del professore **nel modulo B gli stream hanno senso**: sovrapponendo copia e calcolo nel loop sui blocchi di serie il totale scenderebbe
-  verso il solo calcolo, cioè di circa il 26-32% in double e il 39-54% in float (stima, da misurare).
+- **Rapporto (trasposta + kernel) / copia H→D sopra 1**: 2.7-3.2 in double, 1.3-1.6 in float (nel modulo A: 0.66-0.88 e 0.25-0.37).
 - **Copia D→H** (struct `Identifica`, circa 360 byte per serie in double): 0.25-0.64 ms, cioè il 10-18% del totale a $n = 128$ e meno dell'1%
   a $n = 8192$. Non dipende da $n$: pesa sulle serie corte, ed è ciò che i conteggi sulla GPU (atomics, warp e block aggregation) eliminano.
 - **Costo della memoria pinned**: allocare e riempire il buffer vale 1.6-2.6 ripetizioni (meno che in A4, perché il calcolo pesa di più).
@@ -518,7 +513,7 @@ g_b4 <- ggplot(cb4, aes(x = n, y = ns, colour = versione)) +
   labs(x = "n (scala log)", y = "ns per campione (scala log)", colour = NULL,
        title = "Calcolo sulla GPU per campione: thread per serie (B3) contro warp per serie (B4)") +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/b4_calcolo.png", g_b4, width = 9, height = 4.5, dpi = 200)
+ggsave("grafici/b4_calcolo.png", g_b4, width = 9, height = 4.5, dpi = 200)
 g_b4
 ```
 
@@ -546,15 +541,11 @@ sulla copia di verifica con le stesse correzioni stessa validazione con $M = 10\
   Il resto della parte fissa (circa 8 ms in double a $n = 128$) è, come ipotesi, il costo delle 22 riduzioni (110 shuffle per serie,
   doppi in double) più l'occupancy bassa: il kernel usa **157 registri per thread** (B3: 125) e sta a **1 blocco per SM**
   (8 warp per SM, con poco lavoro per warp a $n$ piccolo le latenze non si nascondono).
-- **Risposta alla domanda del professore**: sì, per il warp per serie servono serie lunghe. Con $n \ge 2048$ in float e $n = 8192$ in double
-  il warp per serie conviene; per $n \le 512$ conviene il thread per serie con la trasposta.
 - **Precisione in float molto migliore**: a $n = 8192$ $\hat p$ AIC diverso in 5 serie (B3: 97), BIC in 1 (B3: 37), errore su $\hat\phi$
   $1.2 \cdot 10^{-2}$ (B3: 0.20). Ogni lane somma $n/32$ termini e le 32 somme parziali si combinano ad albero: l'errore di arrotondamento
   cresce molto meno della somma sequenziale. Conferma l'ipotesi della sezione 4 (l'errore viene dalle somme lunghe in float).
 - **Copie**: H→D a 10-12.5 GB/s come B3, D→H 0.3-0.7 ms; il rapporto kernel / H→D è 2.8-14 in double e 1.0-3.2 in float, quindi anche qui
   gli stream hanno senso. L'allocazione pinned vale 1-3.4 ripetizioni.
-
-Miglioramenti: la ripetizione della parte per ordini si toglie con B4b (7.1); la riduzione dei registri è provata in 7.1.
 
 ## 7.1 B4b: la parte per ordini con un lane per serie (shared memory)
 
@@ -603,7 +594,7 @@ if (file.exists(f_b4b) && file.exists(f_b4bf)) {
     labs(x = "n (scala log)", y = "ns per campione (scala log)", colour = NULL,
          title = "Calcolo sulla GPU per campione: B3, B4 e B4b") +
     theme_minimal() + theme(legend.position = "bottom", legend.direction = "vertical")
-  ggsave("../grafici/b4b_calcolo.png", g_b4b, width = 9, height = 5, dpi = 200)
+  ggsave("grafici/b4b_calcolo.png", g_b4b, width = 9, height = 5, dpi = 200)
   print(g_b4b)
 } else cat("Sezione 7.1 saltata: servono", f_b4b, "e", f_b4bf, "\n")
 ```
@@ -641,7 +632,7 @@ if (file.exists(f_b4b) && file.exists(f_b4bf)) {
 
 Fino a B4b ogni serie rimanda all'host la sua struct `Identifica` e `registra` costruisce sull'host l'istogramma `Accumulatori`
 (distribuzione di $\hat p$ per classe, serie con $\hat p = p$, somma degli errori su $\hat\phi$, esclusi, costanti). B5 è B3 con
-quattro varianti dei conteggi (`-DCONTEGGI`, un solo file; teoria in `docs/06_identificazione.md`, §13):
+quattro varianti dei conteggi (`-DCONTEGGI`, un solo file; dettagli in `docs/06_identificazione.md`, §5):
 
 | variante | dove si conta | copie |
 |---|---|---|
@@ -706,7 +697,7 @@ g_b5 <- ggplot(rb5, aes(x = n, y = host_su_var, colour = variante)) +
   labs(x = "n (scala log)", y = "totale host / totale variante (sopra 1: meglio di host)", colour = "conteggi",
        title = "B5: guadagno dei conteggi sulla GPU rispetto a registra sull'host") +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/b5_conteggi.png", g_b5, width = 9, height = 4.5, dpi = 200)
+ggsave("grafici/b5_conteggi.png", g_b5, width = 9, height = 4.5, dpi = 200)
 g_b5
 ```
 
@@ -738,7 +729,7 @@ serie corte, dove la copia di `out` e `registra` pesano; la warp aggregation non
 
 # 9. B6: blocchi di serie e stream
 
-B6 è B5 `atomic` con le $M$ serie divise in blocchi di $B$ (teoria in `docs/06_identificazione.md`, §14). Il blocco $b$ va allo stream
+B6 è B5 `atomic` con le $M$ serie divise in blocchi di $B$ (dettagli in `docs/06_identificazione.md`, §6). Il blocco $b$ va allo stream
 $b \bmod S$; nello stream si susseguono copia H→D, trasposta e kernel. Con $S > 1$ la copia di un blocco può avvenire durante il calcolo
 di un altro. Ogni stream ha i suoi buffer sulla GPU e il suo accumulatore, quindi la memoria della GPU dipende da $S \cdot B$ e non da $M$.
 
@@ -820,7 +811,7 @@ g_b6 <- ggplot(subset(rb6, nome != CONF_B6$nome[1]), aes(x = n, y = guadagno, co
   labs(x = "n (scala log)", y = "tempo del riferimento / tempo (sopra 1: meglio)", colour = NULL,
        title = "B6: guadagno rispetto a 1 stream con B = 10 000") +
   theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(size = 7))
-ggsave("../grafici/b6_stream.png", g_b6, width = 9, height = 5.5, dpi = 200)
+ggsave("grafici/b6_stream.png", g_b6, width = 9, height = 5.5, dpi = 200)
 g_b6
 ```
 
@@ -882,7 +873,7 @@ g_tr <- ggplot(tr, aes(y = stream, yend = stream, x = inizio, xend = fine, colou
   labs(x = "tempo dall'inizio della ripetizione (ms)", y = NULL, colour = NULL,
        title = sprintf("B6: %d blocchi da %d serie su 3 stream (n = %d, double)", n_bl, TR_B, TR_N)) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/b6_traccia_stream.png", g_tr, width = 9, height = 3.8, dpi = 200)
+ggsave("grafici/b6_traccia_stream.png", g_tr, width = 9, height = 3.8, dpi = 200)
 g_tr
 ```
 
@@ -906,7 +897,6 @@ $M = 10^5$ le serie diverse sono 10 volte quelle di $M = 10^4$, perché sono le 
 - **La dimensione del blocco conta.** $B = 2500$ è più lento di $B = 5000$ (a $M = 10^5$ dell'8-9% in double, del 14-27% in float): un kernel
   lancia solo 10 blocchi di thread, quindi due kernel insieme non riempiono i 28 posti della GPU in double (ipotesi). Con 1 stream, $B = 5000$ costa
   il 21-25% in più di $B = 10\,000$ in double: per questo il riferimento è $B = 10\,000$, altrimenti il guadagno degli stream sarebbe gonfiato.
-- **Il criterio del professore** (stream se calcolo $\ge$ copia) è confermato: calcolo / copia vale 2.7-3.2 in double e 1.3-1.6 in float (sezione 6).
 - **Memoria pinned**: non cresce più come $M$ volte i dati, perché il buffer contiene solo le serie del file. Per $n \ge 2048$ il costo è simile fra
   $M = 10^4$ e $10^5$, e con $M$ grande si ammortizza.
 - **Primo lancio a freddo**: il primo programma eseguito dopo una pausa è più lento per $n \le 512$ (a $n = 128$ in double 4.2 contro 3.3 ms, effetto
@@ -919,7 +909,7 @@ $M = 10^5$ le serie diverse sono 10 volte quelle di $M = 10^4$, perché sono le 
 
 In B6 l'host risottomette tutte le operazioni a ogni ripetizione: 4 per blocco (2 copie, trasposta, kernel) più 2 per stream (azzeramento e
 copia dell'accumulatore). B7 le cattura una volta per $n$ in un **CUDA Graph** e poi lancia l'intera ripetizione con una sola chiamata
-(teoria in `docs/06_identificazione.md`, §15). Il confronto è fra due compilazioni dello stesso file: `graph` e `stream` (cioè B6).
+(dettagli in `docs/06_identificazione.md`, §7). Il confronto è fra due compilazioni dello stesso file: `graph` e `stream` (cioè B6).
 
 Si misurano due dimensioni dei blocchi, sempre con 3 stream: $B = 5000$ (la scelta di B6) e $B = 625$ (molti kernel brevi, il caso più favorevole al
 graph).
@@ -972,7 +962,7 @@ g_b7 <- ggplot(rb7, aes(x = n, y = guadagno, colour = lab_B)) +
   labs(x = "n (scala log)", y = "totale stream / totale graph (sopra 1: meglio graph)", colour = NULL,
        title = "B7: guadagno del CUDA Graph rispetto agli stream") +
   theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(size = 7))
-ggsave("../grafici/b7_graph.png", g_b7, width = 9, height = 5.5, dpi = 200)
+ggsave("grafici/b7_graph.png", g_b7, width = 9, height = 5.5, dpi = 200)
 g_b7
 ```
 

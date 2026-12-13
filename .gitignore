@@ -6,6 +6,7 @@ gen_omp
 gen_rw
 monte_carlo_rw
 *.bin
+!prove_progetto/dataset_adf20/*.bin
 dataset_serie_generate/
 dataset_serie_generate_openmp/
 dataset_serie_generate_rw/

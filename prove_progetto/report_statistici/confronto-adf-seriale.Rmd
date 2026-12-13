@@ -12,7 +12,7 @@ output:
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 library(ggplot2)
 ha_urca <- requireNamespace("urca", quietly = TRUE)
-dir.create("../grafici", showWarnings = FALSE)
+dir.create("grafici", showWarnings = FALSE)
 
 # cerca un file prima nella cartella indicata, poi in quella del documento
 trova <- function(cartella, nome) {
@@ -257,7 +257,7 @@ g1 <- ggplot(e, aes(x = factor(n), y = errore_grafico, colour = statistica)) +
   scale_y_log10() +
   labs(x = "n", y = "errore relativo", colour = "") +
   theme_minimal()
-ggsave("../grafici/adf_errore_cpp_r.png", g1, width = 7, height = 4, dpi = 200)
+ggsave("grafici/adf_errore_cpp_r.png", g1, width = 7, height = 4, dpi = 200)
 g1
 ```
 
@@ -305,7 +305,7 @@ g2 <- ggplot(tab, aes(x = n, y = corrette, colour = factor(p), group = p)) +
   labs(x = "n (scala log2)", y = "frazione con d corretto", colour = "p vero") +
   theme_minimal() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
-ggsave("../grafici/adf_d_corretto.png", g2, width = 7, height = 4, dpi = 200)
+ggsave("grafici/adf_d_corretto.png", g2, width = 7, height = 4, dpi = 200)
 g2
 ```
 
@@ -397,7 +397,7 @@ g4 <- ggplot(rw, aes(x = n, y = tasso)) +
   scale_x_continuous(trans = "log2", breaks = rw$n) +
   labs(x = "n (scala log2)", y = "tasso di rifiuto (± 2 errori standard)") +
   theme_minimal()
-ggsave("../grafici/adf_rw_tasso.png", g4, width = 6, height = 4, dpi = 200)
+ggsave("grafici/adf_rw_tasso.png", g4, width = 6, height = 4, dpi = 200)
 g4
 ```
 
@@ -423,7 +423,7 @@ g5 <- ggplot(rw, aes(x = n, y = q05)) +
   labs(x = "n (scala log2)", y = "quantile 5% di tau0 (± 2 errori standard)") +
   theme_minimal()
 if (ha_urca) g5 <- g5 + geom_line(data = rw_mk, aes(y = mk05), colour = "steelblue")   # MacKinnon
-ggsave("../grafici/adf_rw_q05.png", g5, width = 6, height = 4, dpi = 200)
+ggsave("grafici/adf_rw_q05.png", g5, width = 6, height = 4, dpi = 200)
 g5
 ```
 
@@ -456,13 +456,6 @@ if (ha_rw) cat(sprintf("- **Random walk puri:** tasso di rifiuto tra %s e %s (no
 
 **Limiti.** Valore critico asintotico $-2.86$ per ogni $n$ (per $n$ piccolo il quantile è leggermente più negativo); $k = 0$;
 il confronto serie per serie riguarda le prime 20 serie di ogni lunghezza.
-
-# 10. Riferimenti
-
-- D. A. Dickey, W. A. Fuller (1979), *Distribution of the estimators for autoregressive time series with a unit root*.
-- J. G. MacKinnon (1996), *Numerical distribution functions for unit root and cointegration tests*.
-- Box, Jenkins, Reinsel, *Time Series Analysis: Forecasting and Control*.
-- S. Giannerini, *Time Series Analysis 1: Fundamentals and Linear Modelling*, slide del corso, Università di Udine.
 
 ```{r sessione}
 sessionInfo()

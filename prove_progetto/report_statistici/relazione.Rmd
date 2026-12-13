@@ -258,7 +258,7 @@ I tempi e i grafici sono quelli di _`grafici generazione serie.Rmd`_, a cui si r
 | efficienza (speedup / $T$ ) | 1.0 | 0.9-1.1 | 0.7-1.0 | 0.5-0.7 | 0.5-0.6 | 0.4-0.5 |
 
 ```{r gen-speedup, fig.cap="Speedup della generazione OpenMP (schedule static) rispetto al seriale. Tratteggio: speedup ideale; linea verticale: 6 core fisici."}
-knitr::include_graphics("grafici/speedup.png")
+knitr::include_graphics("grafici/relazione/speedup.png")
 ```
 
 Dalla tabella e da Figura 1 e 2 si possono trarre le seguenti considerazioni:
@@ -269,7 +269,7 @@ Dalla tabella e da Figura 1 e 2 si possono trarre le seguenti considerazioni:
   12 thread, con efficienza intorno a 0.4-0.5.
 
 ```{r gen-schedule, fig.cap="Tempo medio per politica di schedule e numero di thread, una faccetta per n. Barre d'errore: una deviazione standard; linea rossa tratteggiata: seriale."}
-knitr::include_graphics("grafici/schedule.png")
+knitr::include_graphics("grafici/relazione/schedule.png")
 ```
 
 Le tre politiche danno tempi simili per ogni $n$ e ogni numero di thread. Il carico per serie è regolare, quindi `static`, che
@@ -465,7 +465,7 @@ Le scelte di questa prima versione:
 **Risultati** ($M = 10^4$, double, mediane di 9 ripetizioni).
 
 ```{r a1-kernel-trasferimenti, fig.cap="A1: tempo del kernel e dei trasferimenti (totale meno kernel) per ogni n."}
-knitr::include_graphics("grafici/a1_kernel_trasferimenti.png")
+knitr::include_graphics("grafici/relazione/a1_kernel_trasferimenti.png")
 ```
 
 | n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
@@ -568,7 +568,7 @@ la trasposta sull'host sommata, A3 con la trasposta sulla GPU. Il riferimento CP
 per ogni $n$.
 
 ```{r a3-confronto, fig.cap="Tempo totale (copie incluse) di A1, A2 con trasposta sull'host e A3, in double e in float, contro OpenMP T = 12 (miglior schedule). M = 10 000."}
-knitr::include_graphics("grafici/a3_confronto_onesto.png")
+knitr::include_graphics("grafici/relazione/a3_confronto_onesto.png")
 ```
 
 | n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
@@ -602,7 +602,7 @@ del giro successivo mentre un altro warp sta ancora leggendo quelli del giro pre
 seconda barriera e 0 con la barriera.
 
 ```{r a4-parti, fig.cap="Tempo per campione di A3 (memoria paginabile) e A4 (pinned), diviso in copie, trasposta e kernel ADF, in double e in float. Linea nera: OpenMP T = 12 (miglior schedule). M = 10 000."}
-knitr::include_graphics("grafici/a4_parti_tempo.png")
+knitr::include_graphics("grafici/relazione/a4_parti_tempo.png")
 ```
 
 |  | double | float |
@@ -722,7 +722,7 @@ Punti principali:
   scelta è stata fatta già nel seriale.
 
 ```{r b-confronto, fig.cap="B1 e B2 in double e in float contro il seriale e OpenMP guided T = 12: solo kernel e totale con i trasferimenti (scale logaritmiche). M = 10 000."}
-knitr::include_graphics("grafici/b_confronto_versioni.png")
+knitr::include_graphics("grafici/relazione/b_confronto_versioni.png")
 ```
 
 | n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
@@ -760,7 +760,7 @@ con lo stesso kernel a tile di A4, poi il kernel di B2, ora con **grid-stride**,
 risultati tornano in memoria pinned. Kernel, risultati e validazione sono quelli di B2.
 
 ```{r b3-parti, fig.cap="Tempo per campione di B2 (trasposta sull'host) e B3 (trasposta sulla GPU, memoria pinned), diviso in trasposta, copie e kernel, in double e in float. Linea nera: OpenMP guided T = 12. M = 10 000."}
-knitr::include_graphics("grafici/b3_parti_tempo.png")
+knitr::include_graphics("grafici/relazione/b3_parti_tempo.png")
 ```
 
 - **La trasposta sparisce dal tempo.** Sulla GPU costa da 0.09 a 9.7 ms, da 12 a 100 volte meno di quella sull'host, e la copia pinned
@@ -848,7 +848,7 @@ __syncwarp();                                                  // prima del grup
 - La tabella occupa 24 KB di shared memory per blocco in double. 
 
 ```{r b4b-calcolo, fig.cap="Calcolo sulla GPU per campione: B3 (thread per serie, trasposta + kernel), B4 (warp per serie) e B4b (warp per le somme, lane per la ricorsione), in double e in float. M = 10 000."}
-knitr::include_graphics("grafici/b4b_calcolo.png")
+knitr::include_graphics("grafici/relazione/b4b_calcolo.png")
 ```
 
 - **In double B3 resta la migliore fino a $n = 4096$**, e i warp la superano solo a $n = 8192$. Il kernel è limitato dal calcolo in
@@ -918,7 +918,7 @@ scendono da 2-4 per serie a uno per cella non nulla per blocco.
 **Correttezza.** Le quattro varianti danno tabelle e validazione identiche fra loro e a B3. Sono stati svolti sull'host gli accumulatori e poi confrontati con gli accumulatori della GPU.
 
 ```{r b5-conteggi, fig.cap="B5: guadagno sul tempo totale dei conteggi sulla GPU (atomic, warp, blocco) rispetto ai conteggi sull'host, in double e in float. Sopra 1 la variante è più veloce di host. M = 10 000."}
-knitr::include_graphics("grafici/b5_conteggi.png")
+knitr::include_graphics("grafici/relazione/b5_conteggi.png")
 ```
 
 Dal grafico si evidenziano i seguenti punti:
@@ -956,7 +956,7 @@ copia degli accumulatori, attesa dei 3 stream, somma sull'host
 8 blocchi da 5000 serie ($M = 40\,000$, $n = 4096$, double); le durate sotto profiler non si usano come misure.
 
 ```{r b6-traccia, fig.cap="Traccia di B6 (nvprof): copie host → GPU (arancione), trasposta (grigio) e kernel (blu) di 8 blocchi da 5000 serie sui 3 stream. n = 4096, double."}
-knitr::include_graphics("grafici/b6_traccia_stream.png")
+knitr::include_graphics("grafici/relazione/b6_traccia_stream.png")
 ```
 
 - Le copie arancioni di uno stream cadono mentre un altro stream sta calcolando: circa l'**88% del tempo di copia è sovrapposto al
@@ -990,7 +990,7 @@ Il confronto seguente è fra due compilazioni dello stesso file, `graph` e `stre
   producono kernel brevi più favorevole al graph).
 
 ```{r b7-graph, fig.cap="B7: tempo totale con gli stream diviso tempo totale con il CUDA Graph (sopra 1: meglio il graph), per B = 5000 e B = 625, M = 10 000 e 100 000, double e float."}
-knitr::include_graphics("grafici/b7_graph.png")
+knitr::include_graphics("grafici/relazione/b7_graph.png")
 ```
 
 - **Con $B = 5000$ il graph non cambia il totale** (differenze entro l'1% in double e il 3% in float). L'host sottomette più in fretta

@@ -11,7 +11,7 @@ output:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 library(ggplot2)
-dir.create("../grafici", showWarnings = FALSE)
+dir.create("grafici", showWarnings = FALSE)
 
 # cerca un file prima nella cartella indicata, poi in quella del documento
 trova <- function(cartella, nome) {
@@ -94,7 +94,7 @@ g3 <- ggplot(ag, aes(x = n, y = tempo_s.mediana)) +
   scale_y_log10() +
   labs(x = "n (scala log2)", y = "tempo mediano (s, scala log)") +
   theme_minimal()
-ggsave("../grafici/adf_tempi_seriale.png", g3, width = 6, height = 4, dpi = 200)
+ggsave("grafici/adf_tempi_seriale.png", g3, width = 6, height = 4, dpi = 200)
 g3
 ```
 
@@ -154,7 +154,7 @@ g_l <- ggplot(w, aes(x = factor(threads), y = rapporto, colour = schedule)) +
   scale_y_log10() +
   labs(x = "thread T", y = "mediana lancio 2 / lancio 1 (scala log)", colour = "schedule") +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/a0_confronto_lanci.png", g_l, width = 9, height = 5, dpi = 200)
+ggsave("grafici/a0_confronto_lanci.png", g_l, width = 9, height = 5, dpi = 200)
 g_l
 ```
 
@@ -211,7 +211,7 @@ g_sp <- ggplot(agg, aes(x = threads, y = speedup, colour = schedule)) +
   expand_limits(y = 0) +
   labs(x = "thread T", y = "speedup sul seriale", colour = "schedule") +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/a0_speedup.png", g_sp, width = 9, height = 5.5, dpi = 200)
+ggsave("grafici/a0_speedup.png", g_sp, width = 9, height = 5.5, dpi = 200)
 g_sp
 ```
 
@@ -242,7 +242,7 @@ g_sp1 <- ggplot(agg, aes(x = threads, y = speedup_T1, colour = schedule)) +
   expand_limits(y = 0) +
   labs(x = "thread T", y = "speedup su OpenMP con T = 1", colour = "schedule") +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/a0_speedup_T1.png", g_sp1, width = 9, height = 5.5, dpi = 200)
+ggsave("grafici/a0_speedup_T1.png", g_sp1, width = 9, height = 5.5, dpi = 200)
 g_sp1
 ```
 
@@ -268,7 +268,7 @@ g2 <- ggplot(agg, aes(x = factor(threads), y = mediana, fill = schedule)) +
   scale_fill_brewer(palette = "Set2") +
   labs(x = "Thread", y = "Tempo mediano (s)", fill = "schedule") +
   theme_minimal()
-ggsave("../grafici/a0_schedule.png", g2, width = 9, height = 6, dpi = 200)
+ggsave("grafici/a0_schedule.png", g2, width = 9, height = 6, dpi = 200)
 g2
 ```
 
@@ -297,7 +297,7 @@ g3 <- ggplot(tutti, aes(x = n, y = mediana, colour = serie, group = serie)) +
   labs(x = "Lunghezza della serie n (scala log)", y = "Tempo mediano (s, scala log)",
        colour = paste("schedule", SCELTA$schedule)) +
   theme_minimal()
-ggsave("../grafici/a0_tempo_vs_n.png", g3, width = 7, height = 4.5, dpi = 200)
+ggsave("grafici/a0_tempo_vs_n.png", g3, width = 7, height = 4.5, dpi = 200)
 g3
 ```
 
@@ -393,7 +393,7 @@ g_a1 <- ggplot(conf, aes(x = n, y = tempo * 1e3, colour = versione)) +
   scale_x_log10(breaks = r1$n) + scale_y_log10() +
   labs(x = "n (scala log)", y = "tempo mediano (ms, scala log)", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/a1_confronto.png", g_a1, width = 7, height = 4.5, dpi = 200)
+ggsave("grafici/a1_confronto.png", g_a1, width = 7, height = 4.5, dpi = 200)
 g_a1
 ```
 
@@ -405,7 +405,7 @@ g_q <- ggplot(parti, aes(x = factor(n), y = tempo * 1e3, fill = parte)) +
   scale_fill_brewer(palette = "Set2") +
   labs(x = "n", y = "tempo mediano (ms)", fill = NULL) +
   theme_minimal()
-ggsave("../grafici/a1_kernel_trasferimenti.png", g_q, width = 7, height = 4, dpi = 200)
+ggsave("grafici/a1_kernel_trasferimenti.png", g_q, width = 7, height = 4, dpi = 200)
 g_q
 ```
 
@@ -429,8 +429,7 @@ knitr::kable(data.frame(r1$n, r1$kernel / (M_a1 * r1$n) * 1e9, r1$banda_kernel, 
 - **Salto tra $n = 2048$ e $4096$**: il costo per campione passa da circa 0.37 a 0.62 ns. A2 (sezione 4) lo elimina, quindi è un effetto
   della memoria (accessi a passo grande, 32-64 KB tra le serie di un warp); il meccanismo preciso (TLB, conflitti in L2/DRAM) non è verificato.
 - **GPU poco occupata**: 10 000 thread contro i 14 336 che i 14 SM possono tenere attivi. Far variare $M$ dirà quanto pesa.
-- Il calcolo in double (stima: circa 21 operazioni per campione) arriva al 40-70% del picco FP64: il kernel potrebbe essere limitato
-  anche dal calcolo, non solo dalla memoria. Il conteggio delle operazioni è una stima.
+- Il calcolo in double (stima: circa 21 operazioni per campione) arriva al 40-70% del picco FP64.
 
 # 4. A2: layout [t][serie], accessi coalesced
 
@@ -476,7 +475,7 @@ g_a2 <- ggplot(ns, aes(x = n, y = ns, colour = versione)) +
   expand_limits(y = 0) +
   labs(x = "n (scala log)", y = "tempo del kernel per campione (ns)", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/a1_a2_per_campione.png", g_a2, width = 7, height = 4.5, dpi = 200)
+ggsave("grafici/a1_a2_per_campione.png", g_a2, width = 7, height = 4.5, dpi = 200)
 g_a2
 ```
 
@@ -560,7 +559,7 @@ g_ms <- ggplot(subset(tm, versione != "seriale"), aes(x = n, y = speedup, colour
   expand_limits(y = 0) +
   labs(x = "n (scala log)", y = "speedup sul seriale", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
-ggsave("../grafici/M_speedup.png", g_ms, width = 9, height = 5, dpi = 200)
+ggsave("grafici/M_speedup.png", g_ms, width = 9, height = 5, dpi = 200)
 g_ms
 ```
 
@@ -584,7 +583,7 @@ g_mn <- ggplot(tm, aes(x = M, y = ns_campione, colour = versione)) +
   scale_x_log10(breaks = M_valori) + scale_y_log10() +
   labs(x = "M (scala log)", y = "ns per campione (scala log)", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/M_ns_per_campione.png", g_mn, width = 9, height = 5, dpi = 200)
+ggsave("grafici/M_ns_per_campione.png", g_mn, width = 9, height = 5, dpi = 200)
 g_mn
 ```
 
@@ -679,7 +678,7 @@ g_fn <- ggplot(subset(tf, misura == "kernel"), aes(x = n, y = ns_campione, colou
   scale_x_log10(breaks = sort(unique(tf$n))) + scale_y_log10() +
   labs(x = "n (scala log)", y = "kernel: ns per campione (scala log)", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
-ggsave("../grafici/float_ns_per_campione.png", g_fn, width = 9, height = 4.5, dpi = 200)
+ggsave("grafici/float_ns_per_campione.png", g_fn, width = 9, height = 4.5, dpi = 200)
 g_fn
 ```
 
@@ -696,7 +695,7 @@ g_fs <- ggplot(sp, aes(x = n, y = speedup, colour = curva)) +
   scale_x_log10(breaks = sort(unique(sp$n))) + scale_y_log10() +
   labs(x = "n (scala log)", y = "speedup sul seriale (scala log)", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
-ggsave("../grafici/float_speedup.png", g_fs, width = 9, height = 4.5, dpi = 200)
+ggsave("grafici/float_speedup.png", g_fs, width = 9, height = 4.5, dpi = 200)
 g_fs
 ```
 
@@ -816,7 +815,7 @@ g_a3 <- ggplot(cf_g, aes(x = n, y = tempo * 1e3, colour = versione)) +
   scale_x_log10(breaks = N_A3) + scale_y_log10() +
   labs(x = "n (scala log)", y = "tempo totale, copie H→D e D→H incluse (ms, scala log)", colour = NULL) +
   theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
-ggsave("../grafici/a3_confronto_onesto.png", g_a3, width = 9, height = 4.5, dpi = 200)
+ggsave("grafici/a3_confronto_onesto.png", g_a3, width = 9, height = 4.5, dpi = 200)
 g_a3
 ```
 
@@ -852,7 +851,7 @@ g_parti <- ggplot(parti, aes(x = factor(n), y = ns, fill = parte)) +
   scale_fill_brewer(palette = "Set2") +
   labs(x = "n", y = "ns per campione", fill = NULL, linetype = NULL) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/a3_parti_tempo.png", g_parti, width = 9, height = 4.5, dpi = 200)
+ggsave("grafici/a3_parti_tempo.png", g_parti, width = 9, height = 4.5, dpi = 200)
 g_parti
 ```
 
@@ -984,7 +983,7 @@ g_a4 <- ggplot(p4, aes(x = factor(n), y = ns, fill = parte)) +
   scale_fill_brewer(palette = "Set2") +
   labs(x = "n", y = "ns per campione", fill = NULL, linetype = NULL) +
   theme_minimal() + theme(legend.position = "bottom")
-ggsave("../grafici/a4_parti_tempo.png", g_a4, width = 9, height = 6, dpi = 200)
+ggsave("grafici/a4_parti_tempo.png", g_a4, width = 9, height = 6, dpi = 200)
 g_a4
 ```
 
@@ -995,10 +994,7 @@ g_a4
   un solo lancio: da ricontrollare nel lancio finale, con $M = 10^4$ il kernel ADF fa un solo giro come in A3).
 - **Il totale di A4 è 1.1-1.7 volte più veloce di A3.** In float A4 arriva **alla pari con OpenMP $T = 12$ per $n \ge 2048$** (1.00-1.02)
   e a 0.7-0.96 per le serie più corte; in double resta a 0.3-0.4 (il calcolo in double da solo vale quanto OpenMP).
-- **Rapporto calcolo / copia H→D sotto 1**: 0.66-0.88 in double, 0.25-0.37 in float. Secondo il criterio del professore (stream solo se il calcolo
-  dura almeno quanto la copia) per il solo test ADF **gli stream non servono**: sovrapponendo perfettamente copia e calcolo il totale
-  scenderebbe al più fino al tempo della copia, cioè di circa il 40% in double e il 15-27% in float, e solo con il loop a blocchi.
-  Con l'identificazione sugli stessi dati il calcolo per byte cresce e il rapporto va rimisurato.
+- **Rapporto calcolo / copia H→D sotto 1**: 0.66-0.88 in double, 0.25-0.37 in float.
 - **La memoria pinned costa**: allocare e riempire il buffer pinned vale 3-7 ripetizioni intere di A4 (477 ms a $n = 8192$ in double).
   Contando anche questo costo A4 scende a 0.04-0.25 di OpenMP. Conviene quindi solo se **lo stesso buffer pinned si riusa** per molte copie:
   è il caso del loop sui blocchi di serie, con un buffer pinned piccolo allocato una volta sola e riempito a turno.

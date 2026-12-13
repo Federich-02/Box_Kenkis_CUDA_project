@@ -5,15 +5,15 @@ author: "Marinato Federico (matricola 157893)"
 date: "A.A. 2025/2026"
 lang: it
 output:
-  html_document:
-    toc: true
-    toc_float: true
-    number_sections: true
-    fig_caption: true
   pdf_document:
     toc: true
     number_sections: true
     latex_engine: xelatex
+    fig_caption: true
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
     fig_caption: true
 ---
 
@@ -768,17 +768,29 @@ knitr::include_graphics("grafici/b3_parti_tempo.png")
 - **B3 è la prima versione in double più veloce di OpenMP** sull'intero programma: 1.0-1.6 volte `guided` con $T = 12$ (B2 con la
   trasposta sull'host: 0.23-0.90). In float è 3.0-5.1 volte più veloce.
 - **Il calcolo dura più della copia.** Il rapporto (trasposta + kernel) / copia H→D è 2.7-3.2 in double e 1.3-1.6 in float, contro
-  0.66-0.88 e 0.25-0.37 di A4. Le copie restano il 26-32% del totale in double e il 39-54% in float: è il tempo che gli stream di B6
-  possono nascondere dietro il calcolo.
+  0.66-0.88 e 0.25-0.37 di A4. Le copie restano il 26-32% del totale in double e il 39-54% in float.
 
 ### B4 un warp per serie, senza trasposta
 
 Fino a B3 ogni serie è elaborata da un solo thread, e il parallelismo è solo **fra le serie**. B4 divide anche il lavoro **dentro la
 serie**: ogni serie è elaborata da un warp di 32 thread (*lane*), e il blocco da 256 thread elabora 8 serie insieme.
 
-**Le somme si dividono fra i lane.** Il lane $l$ legge i campioni $t = l,\ l + 32,\ l + 64, \dots$ e accumula le proprie somme
-parziali: le 10 somme dell'ADF, la media e le 11 autocovarianze (righe [R] dell'Algoritmo 1). Il totale si ottiene con una
-**riduzione nel warp**:
+**Le somme si dividono fra i lane.** Tutto il calcolo che scorre la serie (righe [R] dell'Algoritmo 1) è fatto di somme su $t$, e
+una somma si può spezzare in somme parziali. Il lane $l$ (da 0 a 31) prende i campioni $t = l,\ l + 32,\ l + 64, \dots$, cioè circa
+$n / 32$ valori: con $n = 128$ il lane 3 legge solo $x_3, x_{35}, x_{67}, x_{99}$. A ogni passo del ciclo i 32 lane leggono 32 campioni
+consecutivi della stessa serie, quindi l'accesso è coalesced. Il kernel fa tre passate sulla serie, e ognuna finisce con delle
+riduzioni:
+
+1. **ADF**: ogni lane accumula sui suoi campioni le 5 somme della regressione sulla serie e le 5 sulla serie differenziata.
+   Dopo 10 riduzioni tutti i lane hanno le somme complete, quindi calcolano gli stessi $\tau_0$, $\tau_1$ e lo stesso $\hat d$, senza
+   altre comunicazioni;
+2. **media** della serie differenziata $\hat d$ volte: ogni lane somma i suoi valori di $w_t$, poi 1 riduzione e la divisione per $N$;
+3. **autocovarianze**: per ogni ritardo $k = 0..10$ il lane somma $(w_t - \bar w)(w_{t-k} - \bar w)$ sui suoi $t$, poi 1 riduzione
+   dà $\hat\gamma_k$ (11 riduzioni). Il valore $w_{t-k}$ appartiene in genere a un altro lane, ma ogni lane lo rilegge dalla memoria
+   globale (in pratica dalla cache): non serve scambiarlo.
+
+In tutto sono $10 + 1 + 11 = 22$ riduzioni per serie. Ogni riduzione somma i 32 valori parziali del warp e consegna il totale a
+tutti i lane:
 
 ```cpp
 __device__ real warpReduction_Sum(real val) {
@@ -790,7 +802,7 @@ __device__ real warpReduction_Sum(real val) {
 
 - `__shfl_xor_sync` legge un registro di un altro lane dello stesso warp, senza passare dalla shared memory e senza
   `__syncthreads()`: i lane di un warp si scambiano i dati direttamente. Dopo 5 passi ogni lane ha il totale, e tutti i lane
-  conoscono $\hat d$ e $\hat\gamma_k$ senza altre comunicazioni. Per serie servono 22 riduzioni.
+  conoscono $\hat d$ e $\hat\gamma_k$ senza altre comunicazioni.
 - **Niente trasposta.** Allo stesso passo i 32 lane leggono 32 campioni consecutivi della stessa serie: nel layout del file
   `[serie][t]` la lettura è già coalesced, quindi il kernel di trasposta e il secondo buffer sulla GPU non servono più.
 - **Grid-stride sui warp**: ogni warp elabora una serie, poi salta avanti di tutti i warp della griglia.
@@ -800,17 +812,11 @@ non si divide fra i lane. In B4 tutti i 32 lane la ripetono uguale sulla stessa 
 
 **Risultati** (validazione: in double $\hat d$ e $\hat p$ identici alla CPU).
 
-- **Il warp per serie conviene solo con serie lunghe.** In double, a $n = 128$ il calcolo di B4 è circa 5 volte più lento di B3
-  (14.2 ms contro 2.7) e raggiunge B3 solo a $n = 8192$. In float raggiunge B3 a $n = 512$-$1024$ e a $n = 8192$ è 1.3 volte più veloce.
-- **La parte che non si divide pesa sulle serie corte (Amdahl).** Con 128 campioni ogni lane somma solo 4 valori, mentre la
-  ricorsione costa uguale. In B3 un'istruzione di warp porta avanti la ricorsione di 32 serie diverse, in B4 di una sola: la stessa
-  parte costa 32 volte più istruzioni. Una prova senza la parte per ordini toglie circa 5-6 ms in double (a $n = 128$ il kernel
-  passa da 14.4 a 8.3 ms).
-- **Registri.** Il kernel usa 157 registri per thread e sta a un solo blocco (8 warp) per SM, e con poco lavoro per warp le attese
-  della memoria non si nascondono (ipotesi, insieme al costo delle 22 riduzioni).
-- **In float è molto più preciso.** A $n = 8192$ $\hat p$ AIC cambia in 5 serie su $10^4$ (B3: 97), BIC in 1 (B3: 37). Ogni lane somma
-  $n/32$ termini e le 32 somme parziali si combinano ad albero: l'errore di arrotondamento cresce molto meno che in una somma
-  sequenziale di $n$ termini. Conferma che in float l'errore veniva dalle somme lunghe.
+- **Il warp per serie conviene solo con serie lunghe** (Vedere grafico di B4b) In double, a $n = 128$ il calcolo di B4 è circa 5 volte più lento di B3 e raggiunge B3 solo a $n = 8192$. In float raggiunge B3 a $n = 512$-$1024$ e a $n = 8192$ è 1.3 volte più veloce.
+La lentezza deriva dalla parte che non si divide e pesa soprattutto  sulle serie corte.
+
+Esempio:
+  Con 128 campioni ogni lane somma solo 4 valori, mentre la ricorsione costa uguale. In B3 un'istruzione di warp porta avanti la ricorsione di 32 serie diverse, in B4 di una sola quindi la stessa parte costa 32 volte più istruzioni.
 
 ### B4b warp per le somme, un thread per serie per la ricorsione
 
@@ -819,7 +825,14 @@ B4b tiene di B4 la parte che conviene (le somme divise fra i lane) e toglie quel
 
 1. **tutto il warp, una serie alla volta**: per $b = 0..31$ ADF e autocovarianze con le riduzioni, come in B4. Il lane 0 scrive
    $\hat\gamma_0 .. \hat\gamma_{10}$, $N$ e $\hat d$ della serie $b$ nella riga $b$ di una tabella in **shared memory**;
-2. **ogni lane la sua serie**: il lane $b$ legge la riga $b$ e fa da solo Durbin-Levinson, AIC/BIC e Yule-Walker, come un thread di B3.
+2. **ogni lane la sua serie**: finito il ciclo sulle 32 serie, il lane $b$ legge la riga $b$ e fa da solo Durbin-Levinson, AIC/BIC e
+   Yule-Walker, come un thread di B3.
+
+La fase 2 incomincia solo quando **tutte** le 32 righe sono pronte: la fase 1 ne riempie una per giro, e se la ricorsione partisse
+dopo ogni serie avrebbe i dati di una sola serie. Un lane la calcolerebbe mentre gli altri 31 restano fermi, oppure tutti la
+ripeterebbero uguale come in B4. Raccogliendo prima le $\hat\gamma$ di 32 serie nella tabella in shared memory, ogni lane ha una
+serie diversa, e un'istruzione di warp porta avanti 32 ricorsioni utili invece di una. Solo l'ultimo gruppo, se $M$ non è multiplo
+di 32, ha lane senza serie: nella fase 2 non fanno nulla.
 
 ```cpp
 __shared__ real gam[WARP_PER_BLOCCO][32][PMAX_ANALISI + 1];   // una tabella per warp: riga b = serie b del gruppo
@@ -830,21 +843,14 @@ out[i] = identifica_da_gamma(gam[w][lane], Ns[w][lane]);       // fase 2: il lan
 __syncwarp();                                                  // prima del gruppo successivo, che riscrive la tabella
 ```
 
-- **`__syncwarp()` e non `__syncthreads()`.** Ogni warp usa solo la propria tabella, quindi basta sincronizzare i 32 lane del warp,
-  non tutto il blocco. La prima barriera rende visibili le righe scritte dal lane 0, la seconda impedisce di riscriverle mentre un
-  altro lane le sta ancora leggendo (lo stesso problema della seconda barriera della trasposta in A4).
+- Dato che ogni warp usa solo la propria tabella basta sincronizzare i 32 lane del warp e non tutto il blocco.
 - La parte per ordini costa ora come in B3: un'istruzione di warp porta avanti 32 serie diverse.
-- La tabella occupa 24 KB di shared memory per blocco in double. Validazione e tabelle di $\hat p$ sono identiche a B4, e `racecheck`
-  non trova errori.
+- La tabella occupa 24 KB di shared memory per blocco in double. 
 
 ```{r b4b-calcolo, fig.cap="Calcolo sulla GPU per campione: B3 (thread per serie, trasposta + kernel), B4 (warp per serie) e B4b (warp per le somme, lane per la ricorsione), in double e in float. M = 10 000."}
 knitr::include_graphics("grafici/b4b_calcolo.png")
 ```
 
-- **La ripetizione era il costo fisso.** A $n = 128$ il kernel scende da 14.1 a 9.1 ms in double, vicino agli 8.3 ms di B4 senza la
-  parte per ordini, e da 1.49 a 0.88 ms in float. Il guadagno su B4 è fino a 1.6 volte in double e 1.7 in float, e si riduce al
-  crescere di $n$, dove dominano le somme, uguali nelle due versioni.
-- **In float B4b è la versione più veloce da $n = 256$**: il totale è 4.1-5.3 volte OpenMP (B3: 3.0-5.1). A $n = 128$ resta meglio B3.
 - **In double B3 resta la migliore fino a $n = 4096$**, e i warp la superano solo a $n = 8192$. Il kernel è limitato dal calcolo in
   double: dividere le somme fra i lane non riduce le operazioni da fare, e aggiunge le riduzioni.
 - **La mappatura migliore dipende dal tipo e da $n$**: il warp per serie conviene quando ogni lane ha abbastanza campioni da sommare
@@ -854,9 +860,147 @@ Tabelle complete (anche il confronto dei registri e dell'occupancy di B4b) in `p
 
 ### B5 conteggi di d e p sulla GPU, 4 varianti
 
+Fino a B4b la GPU calcola, ma i conteggi (righe [W] dell'Algoritmo 1) restano sull'host. Ogni serie rimanda la sua struct dei
+risultati (circa 360 byte in double, 3.7 MB con $M = 10^4$), e `registra` costruisce sull'host gli `Accumulatori`:
+
+| campo | celle | cosa conta |
+|---|---|---|
+| `conteggi[classe][p̂]` | 528 | distribuzione di $\hat p$ per classe (criterio AIC o BIC, $p$ vero, $d$ vero) |
+| `corrette[classe]` | 48 | serie con $\hat p = p$ |
+| `err_somma[classe]` | 48 | somma degli errori su $\hat\phi$ di queste serie (un double, non un conteggio) |
+| `dhat_esclusi`, `costanti` | 2 | serie con $\hat d$ escluso, serie con $\hat\gamma_0 \le 0$ |
+
+B5 sposta questi conteggi nel kernel: si copiano verso la GPU i parametri veri di ogni serie (0.5 MB) e tornano solo gli
+accumulatori (2.7 KB). Il contesto qui sono le molte serie della stessa classe che incrementano la stessa cella, (stesso problema
+di scrittura condivisa di A0 e B0). Dato che sulla GPU non c'è una `reduction` automatica: si usano gli **atomics**.
+B5 parte da B3 e confronta quattro modi di contare, scelti in compilazione con `-DCONTEGGI=0..3` dallo stesso sorgente.
+
+**0. `host` (riferimento).** Come B3: la GPU rimanda i risultati di ogni serie e `registra` gira sull'host. Il tempo totale comprende
+la copia e `registra`, così le quattro varianti si confrontano a parità di risultato.
+
+**1. `atomic`: atomics in memoria globale.** Ogni thread, finita la sua serie, aggiorna direttamente gli accumulatori in memoria
+globale con `atomicAdd`. Sono 2-4 atomics per serie (AIC e BIC, più `corrette` ed `err_somma` quando $\hat p = p$), indirizzati a celle diverse secondo la classe.
+
+**2. `warp`: warp aggregation.** Prima di andare in memoria globale i 32 lane di un warp si accordano. I lane che devono incrementare la
+stessa cella formano un gruppo, e un solo lane (il *leader*) fa un atomic con il totale del gruppo:
+
+```cpp
+const int chiave ...                                          // cella da incrementare, -1 = niente da contare
+const unsigned gruppo = __match_any_sync(0xffffffff, chiave); // lane con la mia stessa chiave (bit a 1)
+if (chiave >= 0 && lane == __ffs(gruppo) - 1)                 // leader: il lane più basso del gruppo
+    atomicAdd(&a->conteggi[chiave], __popc(gruppo));          // __popc = numero di lane del gruppo
+```
+
+- `__match_any_sync` restituisce a ogni lane la maschera dei lane con la sua stessa chiave. I lane di uno stesso gruppo ottengono
+  la stessa maschera, quindi sono d'accordo sul leader senza comunicare. `__ffs` dà la posizione del primo bit a 1, `__popc` il numero di bit a 1.
+- I contatori singoli (`dhat_esclusi`, `costanti`) usano `__popc(__ballot_sync(...))`, cioè quanti lane hanno la condizione vera, e un
+  atomic dal lane 0.
+- **`err_somma`** misura quanto sono precisi i coefficienti stimati, ma solo sulle serie in cui l'ordine è stato indovinato
+($\hat p = p$, con $p \ge 1$): solo lì $\hat\phi$ e $\phi$ hanno lo stesso numero di componenti e si possono confrontare.
+Per una serie $i$ di questo tipo l'errore è la media degli scarti assoluti fra i coefficienti stimati e quelli veri (dal file `.meta`):
+
+$$e_i = \frac{1}{p} \sum_{j=1}^{p} \left| \hat\phi_j^{(i)} - \phi_j^{(i)} \right|$$
+
+  Si accumula la somma e non la media perché le somme si possono combinare in qualsiasi ordine (fra i thread di OpenMP, fra i blocchi
+o con gli atomics sulla GPU) e si fa una sola volta alla fine la divisione. 
+Da come si può denotare dalla formula serve la somma dei valori del gruppo e non solo quanti sono. Si usano i *cooperative groups*: `labeled_partition`  forma il gruppo dei lane con la stessa chiave (come `__match_any_sync`), e `reduce` ne somma i valori. Tutti i
+  lane di un warp fanno lo stesso numero di giri, e chi non ha una serie partecipa con chiave $-1$.
+
+**3. `blocco`: block aggregation.** Ogni blocco svolge l'aggregazione in **shared memory** (2.7 KB) e lavora in tre fasi:
+
+1. i thread azzerano insieme l'istogramma del blocco, poi `__syncthreads()`;
+2. ogni thread conta le sue serie con gli stessi `atomicAdd` della variante 1, ma sulla shared memory, molto più veloce della globale;
+3. dopo il ciclo `__syncthreads()`, poi i thread riversano nell'accumulatore globale solo le celle **non nulle**, un atomic per cella.
+
+Le due barriere sono fuori dal ciclo grid-stride, quindi le raggiungono tutti i thread del blocco. Gli atomics in memoria globale
+scendono da 2-4 per serie a uno per cella non nulla per blocco.
+
+**Correttezza.** Le quattro varianti danno tabelle e validazione identiche fra loro e a B3. Sono stati svolti sull'host gli accumulatori e poi confrontati con gli accumulatori della GPU.
+
+```{r b5-conteggi, fig.cap="B5: guadagno sul tempo totale dei conteggi sulla GPU (atomic, warp, blocco) rispetto ai conteggi sull'host, in double e in float. Sopra 1 la variante è più veloce di host. M = 10 000."}
+knitr::include_graphics("grafici/b5_conteggi.png")
+```
+
+Dal grafico si evidenziano i seguenti punti:
+
+- **Contare sulla GPU conviene solo per le serie corte.**. Da $n = 1024$ le differenze sono entro il 3%.
+- **Atomics semplici e block aggregation hanno lo stesso tempo di kernel.** Le linee sono quasi sovrapposte.
+- **La warp aggregation è più lenta**: kernel +6-8% in double e +20-28% in float per $n = 1024$-$4096$.
+
+Per la versione finale si usano quindi gli **atomics semplici**: sono il codice più semplice e valgono quanto la block aggregation.
+
 ### B6 serie divise in blocchi, assegnati a 3 stream
 
+Fino a B5 tutte le $M$ serie si copiano sulla GPU in una volta, e la GPU calcola solo quando la copia è finita: a $n = 4096$ in double
+circa 27 ms di copia su 105 di totale. Da B3 però il calcolo dura 1.3-3.2 volte la copia, quindi c'è abbastanza calcolo dietro cui
+"nascondere" la copia. 
+
+La versione B6 parte dalla versione B5 con gli atomics semplici, con le $M$ serie divise in **blocchi di $B$ serie** distribuiti a turno su
+**3 stream**. Si sono scelti tre stream perchè ogni blocco passa per tre fasi (copia, trasposta, kernel), mentre un blocco è nel kernel ce n'è già uno in copia e uno pronto, e la GPU non resta mai ad aspettare i dati
+
+```
+per ogni blocco b:                                   // tutte chiamate asincrone: l'host non aspetta
+    s = b % 3
+    cudaMemcpyAsync(dati e parametri veri del blocco, host -> GPU, stream s)   // da memoria pinned
+    trasposta<<<..., stream s>>>
+    kernel_identificazione<<<..., stream s>>>         // ADF, identificazione, atomics sull'accumulatore dello stream s
+copia degli accumulatori, attesa dei 3 stream, somma sull'host
+```
+
+ **Fra stream diversi** non c'è un ordine: mentre lo stream 0 calcola, lo stream 1 può copiare il blocco successivo. Le copie host → GPU
+  invece non si sovrappongono fra loro.
+- **Ogni stream ha i suoi buffer e il suo accumulatore** sulla GPU. La memoria della GPU dipende quindi da $3 \cdot B$ e non più da $M$:
+  si possono elaborare più serie di quante ne stiano sulla GPU.
+
+**La traccia.** Il profiler `nvprof` registra inizio e fine di ogni operazione sulla GPU. Il grafico ne mostra una ripetizione, con
+8 blocchi da 5000 serie ($M = 40\,000$, $n = 4096$, double); le durate sotto profiler non si usano come misure.
+
+```{r b6-traccia, fig.cap="Traccia di B6 (nvprof): copie host → GPU (arancione), trasposta (grigio) e kernel (blu) di 8 blocchi da 5000 serie sui 3 stream. n = 4096, double."}
+knitr::include_graphics("grafici/b6_traccia_stream.png")
+```
+
+- Le copie arancioni di uno stream cadono mentre un altro stream sta calcolando: circa l'**88% del tempo di copia è sovrapposto al
+  calcolo**. Resta scoperta solo la prima copia, che non ha niente dietro cui nascondersi (1 blocco su 8).
+- La GPU calcola per circa il **96%** del tempo, e per il 60% ci sono almeno due kernel attivi insieme.
+- Gli spazi bianchi sono attese: le copie host → GPU vanno una alla volta, uno stream riusa i suoi buffer solo quando il blocco precedente è
+finito, e una trasposta parte solo quando si liberano posti sugli SM.
+
+
+**Risultati** (un lancio; il riferimento è 1 stream con $B = 10\,000$).
+
+- **Gli stream convengono se i blocchi sono tanti.** Con $M = 10^5$ (20 blocchi) 3 stream con $B = 5000$ sono **1.43-1.48 volte** più
+  veloci del riferimento in double e **1.39-1.66** in float. Con $M = 10^4$ i blocchi sono solo 2 e il guadagno scende a 1.04-1.18.
+- **Rispetto a OpenMP** misurato con $M = 10^5$: **1.6-1.8 volte in double, 4.5-6.0 in float**. Con $M = 10^4$: 1.1-2.0 in double e
+  3.4-5.7 in float.
+
+Il file contiene $10^4$ serie: con $M = 10^5$ i blocchi rileggono dall'inizio lo stesso buffer pinned. Ogni blocco passa comunque dal
+bus PCIe, quindi la copia è misurata davvero; resta fuori dal tempo solo il caricamento di dati nuovi nel buffer (per esempio da disco).
+
+**Configurazione finale: 3 stream con $B = 5000$.** B6 è la versione finale del progetto.
+
 ### B7 il ciclo dei blocchi catturato come grafo
+
+In B6 l'host risottomette tutte le operazioni a ogni ripetizione: 4 per blocco (2 copie, trasposta, kernel) più 2 per stream
+(azzeramento e copia dell'accumulatore), cioè 86 chiamate con $M = 10^5$ e $B = 5000$. Un **CUDA Graph** descrive queste operazioni una
+volta sola e poi le lancia tutte con una chiamata riducendo il lavoro dell'host.
+
+B7 *cattura* il codice a stream di B6 al posto di costruire il grafo nodo per nodo.
+
+Il confronto seguente è fra due compilazioni dello stesso file, `graph` e `stream` (cioè B6), con $B = 5000$ e con $B = 625$ (blocchi piccoli,
+  producono kernel brevi più favorevole al graph).
+
+```{r b7-graph, fig.cap="B7: tempo totale con gli stream diviso tempo totale con il CUDA Graph (sopra 1: meglio il graph), per B = 5000 e B = 625, M = 10 000 e 100 000, double e float."}
+knitr::include_graphics("grafici/b7_graph.png")
+```
+
+- **Con $B = 5000$ il graph non cambia il totale** (differenze entro l'1% in double e il 3% in float). L'host sottomette più in fretta
+  (a $M = 10^5$ da 0.6-1.2 a 0.25-0.45 ms), ma lo fa mentre la GPU sta già lavorando: il risparmio non si vede nel totale.
+- **Con $B = 625$ il graph aiuta le serie corte**: a $n = 128$ guadagna il 16% in float e il 4-8% in double; da $n = 2048$ la
+  differenza è entro il 2%.
+
+
+La versione finale resta quindi **B6, senza graph**: stesso tempo, codice più semplice, e nell'uso reale le serie si analizzano una
+volta sola. Il graph conviene quando le stesse operazioni brevi si ripetono molte volte.
 
 ### Validazione R modulo B
 
@@ -870,15 +1014,50 @@ Tabelle complete (anche il confronto dei registri e dell'occupancy di B4b) in `p
 
 Dettagli in `confronto-identificazione.Rmd`.
 
-
-# Risultati
-
-*Da scrivere.*
-
 # Conclusioni
 
-*Da scrivere.*
+Il progetto è partito da un ciclo seriale sulle serie e lo ha portato sulla GPU un passo alla volta, misurando l'effetto di ogni
+tecnica. Dai vari step emerge come **conviene portare sulla GPU solo il lavoro che ha abbastanza calcolo per ogni dato copiato**:
 
-# Appendice: compilazione ed esecuzione {-}
+- il solo test ADF (modulo A) legge ogni campione una volta e fa poche operazioni: anche con layout coalesced, trasposta sulla GPU e
+  memoria pinned (A4) la copia dei dati domina rispetto ai tempi di calcolo, e in double la GPU resta a 0.3-0.4 volte OpenMP;
+- la procedura completa (modulo B) rilegge ogni serie 12 volte e aggiunge la ricorsione: il calcolo dura 1.3-3.2 volte la copia, e la
+  GPU supera OpenMP da B3.
 
-*Da scrivere (da `docs/07_comandi.md`).*
+**B6 è la versione migliore** perché mette insieme tutto ciò che le misure hanno mostrato utile, senza pagare quello che non serve:
+
+- legge e copia ogni serie **una volta sola**, nel layout del file, e la traspone sulla GPU (A3) per avere accessi coalesced;
+- copia da **memoria pinned** (A4), e calcola ADF, identificazione e stima in **un solo kernel** con un thread per serie, la mappatura
+  migliore in double (B3);
+- fa i **conteggi sulla GPU** con atomics semplici (B5), quindi non rimanda all'host i risultati di ogni serie;
+- divide le serie in blocchi su **3 stream**, così la copia si nasconde dietro il calcolo e la memoria della GPU non limita più $M$.
+
+Con $M = 10^5$ è **1.6-1.8 volte più veloce di OpenMP** con 12 thread in double e **4.5-6.0 volte** in float, con risultati identici al
+seriale in double. Il CUDA Graph (B7) non la migliora con blocchi di questa dimensione, e la warp aggregation (B5) e il warp per serie in
+double (B4) costano più di quanto fanno risparmiare.
+
+## Sviluppi futuri
+
+- **Serie più lunghe.** Le misure si fermano a $n = 8192$. Il warp per serie (B4, B4b) migliora al crescere di $n$, perché ogni lane ha
+  più campioni da sommare e la parte fissa pesa meno.
+- **B4b con gli stream.** In float B4b è la versione più veloce da $n = 256$ e non ha bisogno della trasposta, quindi ogni blocco avrebbe una fase in meno rispetto a B6. Una versione con il kernel di B4b, i conteggi con gli atomics e i 3 stream potrebbe aumentare i guadagni.
+- **Completare la procedura di Box-Jenkins.**
+  - *Diagnostica* (passo 4): residui del modello stimato e test di Ljung-Box sulle loro autocorrelazioni.
+  - *Previsione* (passo 5): iterazione dell'equazione AR e integrazione $\hat d$ volte, indipendente per ogni serie.
+
+## Bibliografia
+
+- S. Giannerini, *Time Series Analysis 1: Fundamentals and Linear Modelling*, slide del corso, Università di Udine.
+- A. Formisano, slide del corso di *Programmazione su architetture parallele*, Università di Udine: OpenMP, CUDA (memoria, reduction,
+  trasposta, warp shuffle, atomics, stream).
+- G. E. P. Box, G. M. Jenkins, G. C. Reinsel, *Time Series Analysis: Forecasting and Control*, Wiley.
+- D. A. Dickey, W. A. Fuller (1979), *Distribution of the estimators for autoregressive time series with a unit root*, Journal of the
+  American Statistical Association, 74(366), 427-431.
+- J. G. MacKinnon (1996), *Numerical distribution functions for unit root and cointegration tests*, Journal of Applied Econometrics,
+  11(6), 601-618.
+- NVIDIA, *CUDA C++ Programming Guide* e *CUDA C++ Best Practices Guide*.
+
+# Appendice: compilazione ed esecuzione
+
+Il file `prove_progetto/COMANDI.md` raccoglie i comandi per compilare tutto, generare il dataset, lanciare ogni versione e rigenerare i report.
+

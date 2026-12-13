@@ -4,7 +4,7 @@ Procedura di Box-Jenkins (ARIMA(p, d, 0)) su molte serie temporali corte, in ser
 per compilare tutto, generare il dataset, lanciare ogni versione e rigenerare i report. **Tutti i comandi si lanciano dalla cartella
 `prove_progetto/`**: i programmi usano percorsi relativi a questa cartella.
 
-## 1. Requisiti
+## 0. Requisiti
 
 | | usato nel progetto | note |
 |---|---|---|
@@ -16,6 +16,21 @@ per compilare tutto, generare il dataset, lanciare ogni versione e rigenerare i 
 | RAM | circa 7 GB disponibili in WSL | le lunghezze con più di 2 GiB di dati vengono saltate con un messaggio |
 | disco | circa 1.3 GB per il dataset | 2.6 GB se si genera anche la copia OpenMP |
 | R (facoltativo) | R con `rmarkdown`, `knitr`, `ggplot2`; `urca` facoltativo | solo per rigenerare i report |
+
+## 1. Percorso minimo
+
+Per vedere il progetto funzionare dall'inizio alla versione finale:
+
+```bash
+cd prove_progetto
+make && make test
+mkdir -p dataset_serie_generate risultati_tempi conteggi_adf conteggi_p
+./gen_seriale                       # dataset
+./identificazione_seriale           # riferimento CPU della procedura completa
+./identificazione_openmp            # OpenMP
+./identificazione_B6 10000 5000     # versione finale CUDA: valida contro la CPU e misura i tempi
+```
+
 
 ## 2. Compilazione
 
@@ -217,16 +232,3 @@ Rscript -e 'rmarkdown::render("prestazioni-modulo-B.Rmd")'
 Rscript -e 'rmarkdown::render("relazione.Rmd", output_format = "all")'   # PDF (serve LaTeX con xelatex) e HTML
 ```
 
-## 8. Percorso minimo
-
-Per vedere il progetto funzionare dall'inizio alla versione finale:
-
-```bash
-cd prove_progetto
-make && make test
-mkdir -p dataset_serie_generate risultati_tempi conteggi_adf conteggi_p
-./gen_seriale                       # dataset
-./identificazione_seriale           # riferimento CPU della procedura completa
-./identificazione_openmp            # OpenMP
-./identificazione_B6 10000 5000     # versione finale CUDA: valida contro la CPU e misura i tempi
-```

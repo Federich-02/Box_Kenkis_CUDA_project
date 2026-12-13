@@ -51,6 +51,15 @@ make test       # compila ed esegue i test unitari (generatore, ADF, identificaz
 
 Passando da `debug` a `release` (o viceversa) fare prima `make clean`: `make` non vede il cambio di opzioni.
 
+**Warning attesi.** `make` compila senza errori, ma stampa alcuni warning innocui: funzioni o variabili definite e non usate in
+quella particolare compilazione. Non cambiano il comportamento dei programmi.
+
+| warning | dove | perché |
+|---|---|---|
+| `stampa_tabella` defined but not used | `modulo_A/A0_stazionario_seriale.cpp`, `A0_stazionario_openmp.cpp` | funzione di stampa a video rimasta, non chiamata |
+| `elapsed` defined but not used | `comuni/cuda_check.h` (nei programmi del modulo B) | funzione di utilità comune, non usata da tutti i programmi |
+| `variable "grafo" was set but never used` | `modulo_B/B7_identificazione.cu` | nella compilazione senza graph (`-DGRAFO=0`, cioè `identificazione_B7_stream`) il grafo non si usa |
+
 ## 3. Cartelle e dataset
 
 I programmi non creano le cartelle in cui scrivono. Vanno create una volta se non presenti:

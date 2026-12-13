@@ -1,0 +1,994 @@
+---
+title: "Prestazioni del modulo B: identificazione di p, seriale, OpenMP e CUDA"
+author: "Marinato Federico"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(ggplot2)
+dir.create("../grafici", showWarnings = FALSE)
+
+# cerca un file prima nella cartella indicata, poi in quella del documento
+trova <- function(cartella, nome) {
+  candidati <- c(file.path(cartella, nome), nome)
+  c(candidati[file.exists(candidati)], candidati[1])[1]
+}
+M <- 10000
+tempo <- function(nome) trova("../risultati_tempi", sprintf("%s_M%d.csv", nome, M))
+conteggio <- function(nome) trova("../conteggi_p", sprintf("%s_M%d.csv", nome, M))
+
+file_ser <- tempo("B0_identificazione_seriale")
+file_omp <- tempo("B0_identificazione_openmp")
+# versioni CUDA: etichetta -> (file dei tempi, prefisso della colonna versione)
+GPU <- list("B1 double" = c(tempo("B1_identificazione"),       "B1"),
+            "B1 float"  = c(tempo("B1_identificazione_float"), "B1_float"),
+            "B2 double" = c(tempo("B2_identificazione"),       "B2"),
+            "B2 float"  = c(tempo("B2_identificazione_float"), "B2_float"))
+ha_ser <- file.exists(file_ser)
+ha_omp <- file.exists(file_omp)
+ha_gpu <- sapply(GPU, function(g) file.exists(g[1]))
+REP_UTILI <- 9                                       # 10 ripetizioni, la 0 si scarta
+THREADS   <- c(1, 2, 4, 6, 8, 12)
+SCELTA    <- list(schedule = "guided", threads = 12) # riferimento OpenMP per il confronto con CUDA (sezione 2)
+lab_omp   <- paste("OpenMP", SCELTA$schedule, "T =", SCELTA$threads)
+```
+
+# 0. A cosa serve questo documento
+
+Raccoglie i tempi della pipeline di identificazione (modulo B) per tutte le versioni realizzate finora, con $M = 10\,000$ serie per $n$.
+Ogni serie passa per: test ADF $\to \hat d$, autocovarianze $\hat\gamma_0..\hat\gamma_{10}$, Durbin-Levinson, scelta di $p$ con AIC e BIC,
+coefficienti di Yule-Walker (`comuni/identificazione.h`, teoria in `docs/06_identificazione.md`).
+La correttezza statistica è in `confronto-identificazione.Rmd`; qui si misura quanto costa il calcolo.
+
+| versione | parallelismo | layout | file dei tempi |
+|---|---|---|---|
+| B0 seriale | nessuno | `[serie][t]` | `B0_identificazione_seriale_M10000.csv` |
+| B0 OpenMP | un'iterazione per serie, accumulatori privati + `critical` | `[serie][t]` | `B0_identificazione_openmp_M10000.csv` |
+| B1 CUDA | un thread per serie | `[serie][t]` (non coalesced) | `B1_identificazione[_float]_M10000.csv` |
+| B2 CUDA | un thread per serie, trasposta sull'host (`B2_trasp_host`) | `[t][serie]` (coalesced) | `B2_identificazione[_float]_M10000.csv` |
+| B3 CUDA | come B2 con trasposta sulla GPU, memoria pinned, grid-stride (sezione 6) | `[serie][t]` → `[t][serie]` sulla GPU | `B3_identificazione[_float]_M10000.csv` |
+| B4 CUDA | un warp per serie, riduzioni con `__shfl_xor_sync`, memoria pinned, grid-stride sui warp (sezione 7) | `[serie][t]` (coalesced, nessuna trasposta) | `B4_identificazione[_float]_M10000.csv` |
+| B4b CUDA | come B4 nelle somme; parte per ordini con un lane per serie, $\hat\gamma$ passate in shared memory (sezione 7.1) | `[serie][t]` | `B4b_identificazione[_float]_M10000.csv` |
+| B5 CUDA | come B3, con i conteggi di `registra` sull'host o sulla GPU: atomics, warp aggregation, block aggregation (sezione 8) | `[serie][t]` → `[t][serie]` sulla GPU | `B5_identificazione[_float]_{host,atomic,warp,blocco}_M10000.csv` |
+| B6 CUDA | come B5 `atomic`, ma le serie si elaborano a blocchi di $B$ assegnati a turno a più stream (sezione 9) | `[serie][t]` → `[t][serie]` sulla GPU | `B6_identificazione[_float]_atomic_S{stream}_M{M}_B{B}.csv` |
+| B7 CUDA | come B6 con 3 stream, con un'intera ripetizione lanciata come CUDA Graph (sezione 10) | `[serie][t]` → `[t][serie]` sulla GPU | `B7_identificazione[_float]_atomic_{graph,stream}_S3_M{M}_B{B}.csv` |
+| OpenMP, $M = 10^5$ | come B0 OpenMP; con più di 2 GiB di dati ($n \ge 4096$) tiene in RAM solo le $10^4$ serie del file e le riusa (serie $i$ → $i \bmod 10^4$) | `[serie][t]` | `B6_identificazione_openmp_M100000.csv` |
+
+Misure: orologio a muro (CPU) ed eventi CUDA (GPU), escluse lettura e scrittura dei file; 10 ripetizioni, si scarta la 0; si usa la mediana.
+Per le GPU due tempi: **kernel** (solo calcolo) e **totale** (copia H→D dei dati + kernel + copia D→H dei risultati).
+Macchina: Intel i7-10750H (6 core, 12 thread logici), GTX 1650 (Turing, double a 1/32 del float), WSL2.
+
+**Differenza di lavoro.** Il seriale e OpenMP calcolano la pipeline anche con il $d$ vero quando $\hat d \ne d$ (circa il 13% delle serie),
+le versioni CUDA solo con $\hat d$: gli speedup delle GPU sono quindi leggermente favorevoli (al più circa 13%).
+
+```{r stato-file, echo=FALSE, results='asis'}
+mancanti <- c(if (!ha_ser) file_ser, if (!ha_omp) file_omp, sapply(GPU[!ha_gpu], `[`, 1))
+if (length(mancanti) > 0) {
+  cat("**Attenzione, file mancanti** (i blocchi relativi sono saltati):\n\n")
+  cat(paste0("- `", mancanti, "`\n"), sep = "")
+} else cat("Tutti i file richiesti sono presenti.\n")
+```
+
+# 1. Seriale
+
+```{r seriale, eval=ha_ser}
+s <- subset(read.csv(file_ser), rep > 0)
+stopifnot(all(table(s$n) == REP_UTILI))
+ser <- aggregate(tempo_s ~ n, s, median)
+names(ser)[2] <- "t_ser"
+ser$ns_campione <- ser$t_ser / (M * ser$n) * 1e9
+knitr::kable(data.frame(ser$n, ser$t_ser * 1e3, ser$ns_campione), digits = c(0, 1, 2),
+             col.names = c("n", "tempo mediano (ms)", "ns per campione"))
+```
+
+Il costo è lineare in $n$: il costo per campione è circa costante (15-20 ns, un po' più alto per le serie corte). Le autocovarianze leggono la serie 12 volte (media + 11 lag) e con
+$d = 1$ ogni valore di $w$ costa due letture: per questo una serie costa circa 6-7 volte il solo test ADF del modulo A (2.5-2.8 ns per campione).
+
+**Baseline.** Seriale e OpenMP sono stati lanciati nello stesso giro (02/12, sera): OpenMP con $T = 1$ costa 0.92-1.06 volte il seriale
+(tabella in sezione 2), quindi le due misure sono coerenti e gli speedup sul seriale si possono usare. Un lancio precedente del seriale
+(02/12, pomeriggio, 21-26 ns per campione) era disturbato ed è stato sostituito.
+
+# 2. B0 OpenMP
+
+`#pragma omp parallel` con un `Accumulatori` privato per thread, `#pragma omp for schedule(runtime) nowait` sulle serie e somma finale
+in `critical` (una `reduction` su una struct puntata non si può scrivere). Un solo lancio misura static, dynamic e guided per
+$T = 1, 2, 4, 6, 8, 12$. Output identico al seriale (`cmp` dei CSV).
+
+```{r omp, eval=ha_ser && ha_omp}
+o <- subset(read.csv(file_omp), rep > 0)
+stopifnot(all(aggregate(tempo_s ~ schedule + n + threads, o, length)$tempo_s == REP_UTILI))
+agg <- aggregate(tempo_s ~ schedule + n + threads, o, median)
+names(agg)[4] <- "mediana"
+agg <- merge(agg, ser[, c("n", "t_ser")], by = "n")
+agg$speedup  <- agg$t_ser / agg$mediana
+agg$schedule <- factor(agg$schedule, levels = c("static", "dynamic", "guided"))
+
+knitr::kable(as.data.frame.matrix(xtabs(speedup ~ n + threads, subset(agg, schedule == "guided"))), digits = 2,
+             caption = "Speedup sul seriale, guided. Righe: n; colonne: T")
+knitr::kable(as.data.frame.matrix(xtabs(I(mediana / t_ser) ~ n + schedule, subset(agg, threads == 1))), digits = 2,
+             caption = "Tempo OpenMP con T = 1 / tempo seriale (atteso circa 1)")
+# speedup su OpenMP con T = 1: non dipende dalla misura del seriale
+t1 <- subset(agg, threads == 1, c(schedule, n, mediana))
+names(t1)[3] <- "t_T1"
+agg <- merge(agg, t1, by = c("schedule", "n"))
+knitr::kable(as.data.frame.matrix(xtabs(I(t_T1 / mediana) ~ n + threads, subset(agg, schedule == "guided"))), digits = 2,
+             caption = "Speedup su OpenMP con T = 1, guided. Righe: n; colonne: T")
+
+sc <- aggregate(speedup ~ schedule + threads, agg, function(x) c(mediana = median(x), minimo = min(x)))
+sc <- do.call(data.frame, sc)
+knitr::kable(head(sc[order(-sc$speedup.mediana), ], 6), digits = 2, row.names = FALSE,
+             col.names = c("schedule", "T", "speedup mediano sulle n", "speedup minimo sulle n"),
+             caption = "Configurazioni migliori")
+```
+
+```{r grafico-omp, eval=ha_ser && ha_omp, fig.width=9, fig.height=5.5}
+g_omp <- ggplot(agg, aes(x = threads, y = speedup, colour = schedule)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dotted") +            # speedup ideale
+  geom_vline(xintercept = 6, linetype = "dashed", colour = "grey60") +    # core fisici
+  geom_line() + geom_point() +
+  facet_wrap(~ n, nrow = 2, labeller = label_both) +
+  scale_x_continuous(breaks = THREADS) + expand_limits(y = 0) +
+  labs(x = "thread T", y = "speedup sul seriale", colour = "schedule") +
+  theme_minimal() + theme(legend.position = "bottom")
+ggsave("../grafici/b0_speedup.png", g_omp, width = 9, height = 5.5, dpi = 200)
+g_omp
+```
+
+**Risultato.**
+
+- Le tre politiche sono quasi equivalenti; il carico per serie è regolare (cambia solo fra $d = 0$ e $d = 1$ e per il secondo calcolo con il $d$ vero).
+- Con 6 thread (i core fisici) lo speedup su OpenMP con $T = 1$ è 4.1-4.8 per `dynamic` e `guided`, 3.4-4.2 per `static`;
+  oltre i 6 core l'hyperthreading aggiunge ancora qualcosa.
+- **$T = 12$ ha lo speedup mediano più alto** (sul seriale circa 5.2-5.4 per `dynamic` e `guided`, fino a 5.8-5.9 per $n \ge 4096$), ma per
+  le serie corte cala (circa 3.8-4 a $n = 128$): lì `dynamic` e `guided` con $T = 8$ sono più regolari (minimo circa 4.5-4.7).
+- Riferimento CPU per il confronto con CUDA: **`guided` con $T = 12$**, lo stesso usato nel modulo A (mediana sulle $n$ quasi uguale al migliore,
+  `dynamic` $T = 12$).
+
+# 3. CUDA: B1 e B2, double e float
+
+Un thread per serie, 256 thread per blocco: il thread esegue `adf_tau` → $\hat d$ → `identifica` (le stesse funzioni della CPU, `__host__ __device__`)
+e scrive $\hat d$ e la struct `Identifica` (circa 360 byte in double); i conteggi si fanno sull'host.
+B1 legge i dati in layout `[serie][t]`, B2 in `[t][serie]` (trasposti sull'host fuori dal tempo, `identifica(..., passo = m)`).
+Registri per thread (`-Xptxas -v`): 121 in double, 67-68 in float, nessuno spill.
+
+```{r gpu, eval=ha_ser && ha_omp && all(ha_gpu)}
+leggi_gpu <- function(et) {
+  g <- GPU[[et]]
+  d <- subset(read.csv(g[1]), rep > 0)
+  stopifnot(all(table(d$versione, d$n) == REP_UTILI))
+  a <- aggregate(tempo_s ~ versione + n, d, median)
+  a$misura <- sub(paste0("^", g[2], "_"), "", a$versione)      # kernel oppure totale
+  a$versione <- et
+  a
+}
+gpu <- do.call(rbind, lapply(names(GPU), leggi_gpu))
+omp_rif <- subset(agg, schedule == SCELTA$schedule & threads == SCELTA$threads, c(n, mediana))
+names(omp_rif)[2] <- "t_omp"
+gpu <- merge(merge(gpu, ser[, c("n", "t_ser")], by = "n"), omp_rif, by = "n")
+gpu$sp_ser <- gpu$t_ser / gpu$tempo_s
+gpu$sp_omp <- gpu$t_omp / gpu$tempo_s
+gpu$ns_campione <- gpu$tempo_s / (M * gpu$n) * 1e9
+gpu$versione <- factor(gpu$versione, levels = names(GPU))
+
+k <- subset(gpu, misura == "kernel")
+t <- subset(gpu, misura == "totale")
+knitr::kable(as.data.frame.matrix(xtabs(I(tempo_s * 1e3) ~ n + versione, k)), digits = 2,
+             caption = "Solo kernel: tempo mediano (ms)")
+knitr::kable(as.data.frame.matrix(xtabs(I(tempo_s * 1e3) ~ n + versione, t)), digits = 2,
+             caption = "Totale con trasferimenti: tempo mediano (ms)")
+knitr::kable(as.data.frame.matrix(xtabs(sp_ser ~ n + versione, k)), digits = 1,
+             caption = "Solo kernel: speedup sul seriale")
+knitr::kable(as.data.frame.matrix(xtabs(sp_omp ~ n + versione, t)), digits = 2,
+             caption = paste("Totale con trasferimenti: speedup su", lab_omp, "(sotto 1: GPU più lenta)"))
+```
+
+```{r rapporti, eval=ha_ser && ha_omp && all(ha_gpu)}
+kk <- reshape(k[, c("n", "versione", "tempo_s")], idvar = "n", timevar = "versione", direction = "wide")
+kk <- kk[order(kk$n), ]
+knitr::kable(data.frame(kk$n,
+                        kk[["tempo_s.B1 double"]] / kk[["tempo_s.B2 double"]],
+                        kk[["tempo_s.B1 float"]]  / kk[["tempo_s.B2 float"]],
+                        kk[["tempo_s.B2 double"]] / kk[["tempo_s.B2 float"]]),
+             digits = 2, col.names = c("n", "B1 / B2 (double)", "B1 / B2 (float)", "B2 double / B2 float"),
+             caption = "Solo kernel: effetto del layout e del tipo (sopra 1: il secondo è più veloce)")
+```
+
+```{r grafico-gpu, eval=ha_ser && ha_omp && all(ha_gpu), fig.width=9, fig.height=4.5}
+conf <- rbind(data.frame(n = ser$n, tempo = ser$t_ser, versione = "seriale", misura = "CPU"),
+              data.frame(n = omp_rif$n, tempo = omp_rif$t_omp, versione = lab_omp, misura = "CPU"),
+              data.frame(n = gpu$n, tempo = gpu$tempo_s, versione = as.character(gpu$versione), misura = gpu$misura))
+conf$versione <- factor(conf$versione, levels = c("seriale", lab_omp, names(GPU)))
+conf_k <- rbind(transform(subset(conf, misura == "CPU"), pannello = "solo kernel"),
+                transform(subset(conf, misura == "CPU"), pannello = "totale con trasferimenti"),
+                transform(subset(conf, misura == "kernel"), pannello = "solo kernel"),
+                transform(subset(conf, misura == "totale"), pannello = "totale con trasferimenti"))
+g_gpu <- ggplot(conf_k, aes(x = n, y = tempo * 1e3, colour = versione)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ pannello) +
+  scale_x_log10(breaks = ser$n) + scale_y_log10() +
+  labs(x = "n (scala log)", y = "tempo mediano (ms, scala log)", colour = NULL) +
+  theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("../grafici/b_confronto_versioni.png", g_gpu, width = 9, height = 4.5, dpi = 200)
+g_gpu
+```
+
+```{r grafico-ns, eval=ha_ser && ha_omp && all(ha_gpu), fig.width=7, fig.height=4.5}
+g_ns <- ggplot(k, aes(x = n, y = ns_campione, colour = versione)) +
+  geom_line() + geom_point() +
+  scale_x_log10(breaks = ser$n) + expand_limits(y = 0) +
+  labs(x = "n (scala log)", y = "kernel: ns per campione", colour = NULL) +
+  theme_minimal() + theme(legend.position = "bottom")
+ggsave("../grafici/b_kernel_ns_per_campione.png", g_ns, width = 7, height = 4.5, dpi = 200)
+g_ns
+```
+
+**Risultato** (un lancio per versione: B1 del 01/12, B2 del 06/12; i numeri sono ordini di grandezza).
+
+- **Double: il layout conta poco.** B2 è 0.9-1.15 volte B1 fino a $n = 2048$ e circa 1.6 volte più veloce a $n = 4096, 8192$
+  (dove B1 ha il salto già visto in A1). Il kernel costa circa 1.8-2.9 ns per campione in entrambi: come in A2, il limite più probabile è
+  il **calcolo in double** (1/32 del float sulla GTX 1650), non la memoria.
+- **Float: il layout conta molto.** B1 float non migliora rispetto a B1 double (circa 2-2.4 ns per campione: è bloccato sugli accessi
+  non coalesced), mentre **B2 float è 4.3-5.4 volte più veloce di B1 float** **e 3.7-5.6 volte più veloce di B2 double**
+  (circa 0.43-0.49 ns per campione).
+  È lo stesso quadro del modulo A, con un guadagno della coalescenza più marcato perché qui ogni serie si rilegge 12 volte.
+- **Solo kernel rispetto a OpenMP `guided` $T = 12$**: B1 double 0.9-1.8, B2 double 1.3-2.0, B2 float 5.4-11 (sul seriale: B2 double 7-9, B2 float 32-42).
+- **Con i trasferimenti, senza contare la trasposta sull'host (sezione 3.1)**, le versioni double sono **alla pari con OpenMP** (B1 0.7-1.2, B2 0.9-1.2):
+  la copia H→D da memoria paginabile (5-8.5 GB/s) pesa il 31-42% del totale di B2. **B2 float è 2.4-4.5 volte più veloce di OpenMP**, perché i dati in
+  float pesano la metà; nel suo totale la copia pesa il 53-64%.
+- Rispetto al modulo A la GPU guadagna di più: il calcolo per campione è circa 6 volte maggiore, quindi la copia (che costa uguale) pesa meno.
+  Memoria pinned e trasposta sulla GPU sono in B3 (sezione 6).
+
+## 3.1 Costo della trasposta sull'host (B2)
+
+B2 riceve i dati in layout `[t][serie]`: la trasposta (`trasposta_dati`, doppio ciclo seriale sull'host) è **fuori dal tempo misurato**
+con gli eventi CUDA, come in A2. Ma il file è in layout `[serie][t]`, quindi in un uso reale la trasposta fa parte del costo.
+Dal 06/12 B2 la misura a ogni ripetizione (righe `B2_trasp_host` del CSV, buffer di destinazione già allocato); se il CSV non ha ancora
+quelle righe si usano i valori misurati a parte il 02/12 (stesso ciclo, con la `malloc` della destinazione dentro il tempo, circa il 30-40% in più per $n \ge 2048$).
+
+```{r trasposta, eval=ha_ser && ha_omp && all(ha_gpu)}
+# mediana di B2_trasp_host dal CSV di B2 (NULL se B2 non e' ancora stato rilanciato con la misura)
+trasp_csv <- function(f, pref) {
+  d <- subset(read.csv(f), rep > 0 & versione == paste0(pref, "_trasp_host"))
+  if (nrow(d) == 0) return(NULL)
+  a <- aggregate(tempo_s ~ n, d, median)
+  setNames(a$tempo_s, a$n)
+}
+td <- trasp_csv(GPU[["B2 double"]][1], "B2")
+tf <- trasp_csv(GPU[["B2 float"]][1],  "B2_float")
+if (!is.null(td) && !is.null(tf)) {
+  trasp <- data.frame(n = as.numeric(names(td)), trasp_double = as.numeric(td), trasp_float = as.numeric(tf[names(td)]))
+  fonte_trasp <- "CSV di B2 (righe B2_trasp_host)"
+} else {
+  trasp <- data.frame(n = c(128, 256, 512, 1024, 2048, 4096, 8192),
+                      trasp_double = c(1.70, 5.42, 16.52, 40.02, 218.83, 482.16, 1028.85) / 1e3,   # s, misura del 02/12
+                      trasp_float  = c(0.87, 2.46, 6.75, 27.56, 181.05, 420.86, 862.07) / 1e3)
+  fonte_trasp <- "misura a parte del 02/12 (B2 non ancora rilanciato con B2_trasp_host)"
+}
+cat("Tempi della trasposta sull'host:", fonte_trasp, "\n")
+b2d <- subset(t, versione == "B2 double", c(n, tempo_s, t_omp))
+b2f <- subset(t, versione == "B2 float",  c(n, tempo_s))
+x <- merge(merge(trasp, b2d, by = "n"), b2f, by = "n", suffixes = c("_d", "_f"))
+knitr::kable(data.frame(x$n, x$trasp_double * 1e3, x$trasp_float * 1e3,
+                        x$t_omp / x$tempo_s_d, x$t_omp / (x$tempo_s_d + x$trasp_double),
+                        x$t_omp / x$tempo_s_f, x$t_omp / (x$tempo_s_f + x$trasp_float)),
+             digits = c(0, 1, 1, 2, 2, 2, 2),
+             col.names = c("n", "trasposta double (ms)", "trasposta float (ms)",
+                           "B2 double totale / OpenMP", "con trasposta",
+                           "B2 float totale / OpenMP", "con trasposta"),
+             caption = paste("Speedup del totale di B2 su", lab_omp, "senza e con la trasposta sull'host (sotto 1: GPU più lenta)"))
+```
+
+**Risultato.** La trasposta sull'host costa più di tutto il resto: a $n = 8192$ circa 0.72 s in double e 0.68 s in float, contro 80 ms del totale
+di B2 float. Fra $n = 1024$ e $2048$ il suo tempo cresce di 6-8 volte a fronte di dati doppi (scritture a passo $M$; *ipotesi*: TLB, come in A2).
+Contando la trasposta, **B2 float batte OpenMP solo fino a $n = 1024$** (2.4-2.6 volte per $n \le 256$, 1.2 a $n = 1024$) e per $n \ge 2048$
+è circa 3 volte più lento (0.28-0.40); B2 double scende a 0.23-0.9 volte OpenMP. La conclusione "B2 float batte OpenMP anche con i trasferimenti"
+vale quindi **solo se i dati sono già in layout `[t][serie]`**. È il motivo concreto per A3 e B3: trasposta sulla GPU con memoria shared
+(lettura e scrittura coalesced), dopo la copia dei dati nel layout del file. Una trasposta a blocchi o in parallelo sull'host costerebbe meno
+di quella misurata qui, che è il ciclo ingenuo usato nel codice (non misurato).
+
+# 4. Precisione: double e float contro la CPU
+
+Per ogni serie la GPU è confrontata con `identifica` in double sulla CPU (`comuni/validazione_gpu.h`): $\hat d$, $\hat p$ AIC e BIC
+diversi; errore massimo su $\hat\gamma$ (relativo a $\hat\gamma_0$), PACF e $\hat\phi$ (questi solo se $\hat p$ coincide).
+
+```{r validazione}
+val <- do.call(rbind, lapply(c("B1", "B1_float", "B2", "B2_float", "B3", "B3_float", "B4", "B4_float", "B4b", "B4b_float",
+                             "B5_host", "B5_float_host", "B5_atomic", "B5_float_atomic", "B5_warp", "B5_float_warp", "B5_blocco", "B5_float_blocco",
+                             "B6_atomic_S3", "B6_float_atomic_S3", "B7_atomic_graph_S3", "B7_float_atomic_graph_S3"), function(v) {
+  # B6 e B7 hanno anche M e B nel nome: qui 3 stream, B = 5000 (le altre configurazioni danno gli stessi valori, sezione 9)
+  f <- if (startsWith(v, "B6") || startsWith(v, "B7")) trova("../conteggi_p", sprintf("validazione_%s_M%d_B5000.csv", v, M))
+       else conteggio(paste0("validazione_", v))
+  if (!file.exists(f)) return(NULL)
+  d <- read.csv(f)
+  d$versione <- sub("_", " ", v)
+  d
+}))
+if (!is.null(val)) {
+  w <- val[order(val$versione, val$n), c("versione", "n", "dhat_diversi", "p_aic_diversi", "p_bic_diversi",
+                                         "err_gamma_max", "err_pacf_max", "err_phi_max")]
+  for (cc in c("err_gamma_max", "err_pacf_max", "err_phi_max")) w[[cc]] <- formatC(w[[cc]], format = "e", digits = 1)
+  knitr::kable(w, row.names = FALSE,
+               col.names = c("versione", "n", "d̂ diversi", "p̂ AIC diversi", "p̂ BIC diversi",
+                             "errore max γ̂", "errore max PACF", "errore max φ̂"),
+               caption = sprintf("Validazione contro la CPU in double (M = %d)", M))
+}
+```
+
+- **Double**: $\hat d$ e $\hat p$ identici su tutte le serie, errori $\le 2 \cdot 10^{-11}$ (le FMA della GPU cambiano solo le ultime cifre).
+  Le tabelle di $\hat p$ (`tabella_p`) e degli errori su $\phi$ coincidono con il seriale per $\hat d$ stimato.
+- **Float**: B1, B2 e B3 danno gli stessi risultati (B4 è molto più preciso, sezione 7). $\hat d$ cambia in una sola serie; $\hat p$ cambia in un numero di serie che cresce con $n$
+  (a $n = 8192$: 97 serie su $10^4$ con AIC, 37 con BIC). L'errore su $\hat\gamma$ resta circa $10^{-6}$-$10^{-5}$, ma su PACF e $\hat\phi$ arriva
+  a $10^{-2}$-$10^{-1}$ per $n$ grande. Ipotesi (non verificata): l'errore di arrotondamento delle somme lunghe in float sposta AIC e BIC quando
+  due ordini hanno valori vicini, e Durbin-Levinson amplifica l'errore sulle $\hat\gamma$ quando $\sigma^2_k$ è piccolo.
+- **Conseguenza**: il float è 4-5.5 volte più veloce sul kernel di B2 ma cambia la scelta di $p$ in fino all'1% delle serie. Da valutare se l'effetto sulle
+  frazioni $\hat p = p$ è trascurabile rispetto all'errore statistico, oppure usare float per i dati e double per gli accumulatori (variante mista).
+
+# 5. Riepilogo
+
+Speedup rispetto a OpenMP `guided` $T = 12$ (sopra 1: GPU più veloce), $M = 10^4$, $n = 128$-$8192$. Fino a B4b il totale GPU
+non comprende `registra` sull'host (circa 0.2-0.3 ms); per B5, B6 e B7 il totale arriva agli accumulatori pronti (sezioni 8-10).
+Per $M = 10^5$ il confronto è con OpenMP misurato allo stesso $M$ (sezione 9):
+
+| versione | solo kernel | totale | totale dai dati del file | precisione |
+|---|---|---|---|---|
+| B0 OpenMP guided $T=12$ | — | 1 (4.0-5.8 volte OpenMP con $T = 1$) | 1 | identico al seriale |
+| B1 double | 0.9-1.8 | 0.7-1.2 | 0.7-1.2 | identico (errori $\le 10^{-11}$) |
+| B2 double | 1.3-2.0 | 0.9-1.2 | 0.23-0.9 (trasposta sull'host) | identico |
+| **B3 double** | 1.3-2.0 | **1.0-1.6** | **1.0-1.6** (0.4-0.55 con l'allocazione pinned) | identico |
+| B1 float | 1.1-2.6 | 0.9-1.9 | 0.9-1.9 | $\hat p$ diversi fino a 1% |
+| B2 float | 5.4-11 | 2.4-4.5 | 2.4-2.6 per $n \le 256$, 0.3-0.4 per $n \ge 2048$ | $\hat p$ diversi fino a 1% |
+| **B3 float** | 5.4-11 | **3.0-5.1** | **3.0-5.1** (1.1-1.5 con l'allocazione pinned) | come B2 float |
+| B4 double | — | 0.42-1.17 (sopra 1 da $n = 2048$) | 0.42-1.17 | identico (errori $\le 10^{-9}$) |
+| B4 float | — | 2.9-4.2 | 2.9-4.2 | $\hat p$ diversi in 6 serie su $10^4$ |
+| B4b double | — | 0.62-1.14 (circa 1 da $n = 256$) | 0.62-1.14 | identico |
+| **B4b float** | — | **4.1-5.3** | **4.1-5.3** | come B4 float |
+| B5 double, conteggi sulla GPU (blocco) | — | 1.02-1.77 (con i conteggi) | 1.02-1.77 | identico |
+| B5 float, conteggi sulla GPU (blocco) | — | 2.8-4.7 (con i conteggi) | 2.8-4.7 | come B3 float |
+| **B6 double**, 3 stream, $B = 5000$ | — | **1.1-2.0** (con i conteggi); a $M = 10^5$ **1.6-1.8** | come il totale | identico |
+| **B6 float**, 3 stream, $B = 5000$ | — | **3.4-5.7** (con i conteggi); a $M = 10^5$ **4.5-6.0** | come il totale | come B3 float |
+| B7 (CUDA Graph), $B = 5000$ | — | come B6 (differenze entro il 3%) | come il totale | come B6 |
+
+"Totale dai dati del file": il confronto onesto, tutte le versioni partono dai dati sull'host in layout `[serie][t]`.
+
+Prossimi passi (piano concordato il 04/12, `docs/02_struttura_e_passi_progetto.md`, §5): fatti B3 (sezione 6), B4 e B4b (sezione 7), i conteggi
+sulla GPU B5 (sezione 8) il loop sui blocchi con gli stream B6 (sezione 9) e CUDA Graph B7 (sezione 10). Restano la versione finale ADF + identificazione e lo sweep in $M$.
+
+# 6. B3: trasposta sulla GPU, memoria pinned e grid-stride
+
+Come A3 + A4 nel modulo A, in un passo solo: i dati si copiano sulla GPU nel layout del file `[serie][t]` da **memoria pinned**, un kernel a tile
+32 × 32 in shared memory li traspone (stessa funzione di A4, grid-stride con griglia al massimo 32 × 512 e seconda `__syncthreads()`), poi il
+kernel di identificazione di B2 con **grid-stride** (griglia: SM × blocchi attivi per SM, da `cudaOccupancyMaxActiveBlocksPerMultiprocessor`).
+Anche $\hat d$ e le struct `Identifica` tornano in memoria pinned.
+
+Tempi salvati da B3 (una riga per ripetizione): `B3_h2d`, `B3_trasp`, `B3_kernel`, `B3_d2h`, `B3_totale`; una volta per $n$ (`rep = 0`)
+`B3_alloc_pinned`, il costo di allocare e riempire il buffer pinned. Il confronto onesto con B2 somma al totale di B2 la trasposta sull'host (3.1).
+
+```{r b3-lettura}
+f_b3  <- tempo("B3_identificazione")
+f_b3f <- tempo("B3_identificazione_float")
+ha_b3 <- file.exists(f_b3) && file.exists(f_b3f) && ha_ser && ha_omp && all(ha_gpu)
+if (!ha_b3) cat("Sezione 6 saltata: servono", f_b3, "e", f_b3f, "\n")
+```
+
+```{r b3, eval=ha_b3}
+N_B <- sort(unique(ser$n))
+# mediana per n di una riga del CSV; tutte = TRUE tiene anche rep = 0 (per alloc_pinned)
+med_v <- function(f, v, tutte = FALSE) {
+  d <- read.csv(f)
+  d <- d[d$versione == v & (tutte | d$rep > 0), ]
+  if (nrow(d) == 0) return(rep(NA_real_, length(N_B)))
+  a <- aggregate(tempo_s ~ n, d, median)
+  as.numeric(setNames(a$tempo_s, a$n)[as.character(N_B)])
+}
+righe_b3 <- list(); parti_b3 <- list()
+t_omp_b <- omp_rif$t_omp[match(N_B, omp_rif$n)]
+for (tipo in c("double", "float")) {
+  suf  <- if (tipo == "float") "_float" else ""
+  byte <- if (tipo == "float") 4 else 8
+  f3 <- if (tipo == "float") f_b3f else f_b3
+  f2 <- GPU[[paste("B2", tipo)]][1]
+  h2d <- med_v(f3, paste0("B3", suf, "_h2d"));   tr  <- med_v(f3, paste0("B3", suf, "_trasp"))
+  k3  <- med_v(f3, paste0("B3", suf, "_kernel")); d2h <- med_v(f3, paste0("B3", suf, "_d2h"))
+  t3  <- med_v(f3, paste0("B3", suf, "_totale")); al  <- med_v(f3, paste0("B3", suf, "_alloc_pinned"), tutte = TRUE)
+  t2  <- med_v(f2, paste0("B2", suf, "_totale")); k2  <- med_v(f2, paste0("B2", suf, "_kernel"))
+  th  <- trasp[[paste0("trasp_", tipo)]][match(N_B, trasp$n)]          # trasposta sull'host (3.1)
+  campioni <- M * N_B
+  righe_b3[[tipo]] <- data.frame(
+    tipo = tipo, n = N_B,
+    banda_h2d = campioni * byte / h2d / 1e9, h2d = h2d * 1e3, trasp = tr * 1e3, kernel = k3 * 1e3, d2h = d2h * 1e3, totale = t3 * 1e3,
+    rapporto = (tr + k3) / h2d, alloc = al * 1e3, alloc_rep = al / t3,
+    b2_su_b3 = (t2 + th) / t3,
+    sp_b2 = t_omp_b / (t2 + th), sp_b3 = t_omp_b / t3, sp_b3_alloc = t_omp_b / (t3 + al))
+  parti_b3[[tipo]] <- rbind(
+    data.frame(tipo = tipo, versione = "B2 (trasposta sull'host)", n = N_B, parte = "trasposta",       ns = th / campioni * 1e9),
+    data.frame(tipo = tipo, versione = "B2 (trasposta sull'host)", n = N_B, parte = "copie H→D e D→H", ns = (t2 - k2) / campioni * 1e9),
+    data.frame(tipo = tipo, versione = "B2 (trasposta sull'host)", n = N_B, parte = "kernel",          ns = k2 / campioni * 1e9),
+    data.frame(tipo = tipo, versione = "B3 (GPU, pinned)",          n = N_B, parte = "trasposta",       ns = tr / campioni * 1e9),
+    data.frame(tipo = tipo, versione = "B3 (GPU, pinned)",          n = N_B, parte = "copie H→D e D→H", ns = (t3 - tr - k3) / campioni * 1e9),
+    data.frame(tipo = tipo, versione = "B3 (GPU, pinned)",          n = N_B, parte = "kernel",          ns = k3 / campioni * 1e9))
+}
+rb3 <- do.call(rbind, righe_b3)
+knitr::kable(rb3[, c("tipo", "n", "h2d", "banda_h2d", "trasp", "kernel", "d2h", "totale")], digits = c(0, 0, 2, 1, 2, 2, 2, 2),
+             row.names = FALSE,
+             col.names = c("tipo", "n", "H→D (ms)", "banda H→D (GB/s)", "trasposta GPU (ms)", "kernel (ms)", "D→H (ms)", "totale (ms)"),
+             caption = "B3: parti del tempo (mediane)")
+knitr::kable(rb3[, c("tipo", "n", "rapporto", "alloc", "alloc_rep", "b2_su_b3", "sp_b2", "sp_b3", "sp_b3_alloc")],
+             digits = c(0, 0, 2, 1, 1, 2, 2, 2, 3), row.names = FALSE,
+             col.names = c("tipo", "n", "(trasposta + kernel) / H→D", "allocazione pinned (ms)", "allocazione / totale B3",
+                           "(B2 + trasposta host) / B3", "B2 + trasposta host / OpenMP", "B3 / OpenMP", "B3 con allocazione / OpenMP"),
+             caption = paste("Rapporto calcolo / copia, costo della memoria pinned e speedup su", lab_omp, "(sotto 1: GPU più lenta)"))
+```
+
+```{r grafico-b3, eval=ha_b3, fig.width=9, fig.height=6}
+pb3 <- do.call(rbind, parti_b3)
+pb3$parte <- factor(pb3$parte, levels = c("trasposta", "copie H→D e D→H", "kernel"))
+pb3$tipo  <- paste("GPU in", pb3$tipo)
+omp_ns_b <- data.frame(n = N_B, ns = t_omp_b / (M * N_B) * 1e9)
+g_b3 <- ggplot(pb3, aes(x = factor(n), y = ns, fill = parte)) +
+  geom_col(width = 0.7) +
+  geom_line(data = omp_ns_b, aes(x = factor(n), y = ns, group = 1, linetype = lab_omp), inherit.aes = FALSE, colour = "black") +
+  geom_point(data = omp_ns_b, aes(x = factor(n), y = ns), inherit.aes = FALSE, colour = "black") +
+  facet_grid(versione ~ tipo, scales = "free_y") +
+  scale_fill_brewer(palette = "Set2") +
+  labs(x = "n", y = "ns per campione (scala libera per riga)", fill = NULL, linetype = NULL) +
+  theme_minimal() + theme(legend.position = "bottom")
+ggsave("../grafici/b3_parti_tempo.png", g_b3, width = 9, height = 6, dpi = 200)
+g_b3
+```
+
+**Risultato** (un lancio, 06/12). Correttezza: tabelle di $\hat p$, errori su $\phi$ e validazione identici a B2, in double e in float;
+con griglia forzata a 2 × 2 e $M = 10\,007$ validazione a 0, `memcheck` e `racecheck` senza errori. Il kernel di identificazione sta a
+**2 blocchi da 256 thread per SM** (registri: 121 per thread in double), quindi al massimo 28 blocchi: con $M = 10^4$ ogni thread elabora 1 o 2 serie,
+e il kernel costa quanto in B2.
+
+- **Copia H→D pinned a 11-12.5 GB/s** contro 5-8.5 GB/s della copia paginabile di B2; la trasposta sulla GPU (0.09-9.7 ms) costa 12-100 volte meno
+  di quella sull'host. Le copie scendono al 26-32% del totale in double e al 39-54% in float.
+- **B3 è la prima versione double più veloce di OpenMP sul programma completo dai dati del file**: 1.0-1.6 volte `guided` $T = 12$
+  (B2 con la trasposta sull'host: 0.23-0.9). In float 3.0-5.1 volte. Rispetto a B2 + trasposta sull'host B3 è 1.8-4.5 volte più veloce in double
+  e 1.9-11 in float; rispetto a B2 senza trasposta 1.06-1.3.
+- **Rapporto (trasposta + kernel) / copia H→D sopra 1**: 2.7-3.2 in double, 1.3-1.6 in float (nel modulo A: 0.66-0.88 e 0.25-0.37). Secondo il criterio
+  del professore **nel modulo B gli stream hanno senso**: sovrapponendo copia e calcolo nel loop sui blocchi di serie il totale scenderebbe
+  verso il solo calcolo, cioè di circa il 26-32% in double e il 39-54% in float (stima, da misurare).
+- **Copia D→H** (struct `Identifica`, circa 360 byte per serie in double): 0.25-0.64 ms, cioè il 10-18% del totale a $n = 128$ e meno dell'1%
+  a $n = 8192$. Non dipende da $n$: pesa sulle serie corte, ed è ciò che i conteggi sulla GPU (atomics, warp e block aggregation) eliminano.
+- **Costo della memoria pinned**: allocare e riempire il buffer vale 1.6-2.6 ripetizioni (meno che in A4, perché il calcolo pesa di più).
+  Contandolo, B3 scende a 0.4-0.55 volte OpenMP in double e 1.1-1.5 in float: va ammortizzato riusando un buffer pinned piccolo nel loop sui blocchi.
+
+# 7. B4: un warp per serie
+
+Ogni serie è elaborata da un warp di 32 thread invece che da un thread solo. Il lane $l$ legge i campioni $t = l, l + 32, l + 64, \dots$:
+in una istruzione il warp legge 32 valori contigui della stessa serie, quindi il layout del file `[serie][t]` è già coalesced e
+**non serve la trasposta** (un solo buffer di dati sulla GPU invece di due). Ogni lane accumula somme parziali (le 5 + 5 somme dell'ADF,
+la media, le 11 autocovarianze); 22 riduzioni con `__shfl_xor_sync` (5 passi ciascuna) danno il totale a tutti i lane.
+Durbin-Levinson, `scelta_p` e Yule-Walker sono ricorsioni su al più 10 ordini: tutti i lane le ripetono uguali (funzioni seriali di
+`identificazione.h`), scrive il lane 0. Grid-stride sui warp, blocchi da 256 thread (8 serie per blocco), griglia SM × blocchi attivi per SM;
+memoria pinned come B3.
+
+Tempi salvati: `B4_h2d`, `B4_kernel`, `B4_d2h`, `B4_totale`; `B4_alloc_pinned` una volta per $n$. Il confronto con B3 è sul
+**calcolo sulla GPU**: trasposta + kernel di B3 contro il solo kernel di B4.
+
+```{r b4-lettura}
+f_b4  <- tempo("B4_identificazione")
+f_b4f <- tempo("B4_identificazione_float")
+ha_b4 <- file.exists(f_b4) && file.exists(f_b4f) && ha_b3
+if (!ha_b4) cat("Sezione 7 saltata: servono", f_b4, "e", f_b4f, "(e i dati della sezione 6)\n")
+```
+
+```{r b4, eval=ha_b4}
+righe_b4 <- list(); calc_b4 <- list()
+for (tipo in c("double", "float")) {
+  suf <- if (tipo == "float") "_float" else ""
+  f3  <- if (tipo == "float") f_b3f else f_b3
+  f4  <- if (tipo == "float") f_b4f else f_b4
+  c3  <- med_v(f3, paste0("B3", suf, "_trasp")) + med_v(f3, paste0("B3", suf, "_kernel"))
+  t3  <- med_v(f3, paste0("B3", suf, "_totale"))
+  k4  <- med_v(f4, paste0("B4", suf, "_kernel")); h4 <- med_v(f4, paste0("B4", suf, "_h2d"))
+  d4  <- med_v(f4, paste0("B4", suf, "_d2h"));    t4 <- med_v(f4, paste0("B4", suf, "_totale"))
+  al4 <- med_v(f4, paste0("B4", suf, "_alloc_pinned"), tutte = TRUE)
+  righe_b4[[tipo]] <- data.frame(
+    tipo = tipo, n = N_B, calc_b3 = c3 * 1e3, kernel_b4 = k4 * 1e3, b3_su_b4 = c3 / k4,
+    h2d = h4 * 1e3, d2h = d4 * 1e3, totale_b4 = t4 * 1e3, tot_b3_su_b4 = t3 / t4, rapporto = k4 / h4,
+    sp_b3 = t_omp_b / t3, sp_b4 = t_omp_b / t4, sp_b4_alloc = t_omp_b / (t4 + al4))
+  calc_b4[[tipo]] <- rbind(
+    data.frame(tipo = paste("GPU in", tipo), versione = "B3: trasposta + kernel (thread per serie)", n = N_B, ns = c3 / (M * N_B) * 1e9),
+    data.frame(tipo = paste("GPU in", tipo), versione = "B4: kernel (warp per serie)",               n = N_B, ns = k4 / (M * N_B) * 1e9))
+}
+rb4 <- do.call(rbind, righe_b4)
+knitr::kable(rb4[, c("tipo", "n", "calc_b3", "kernel_b4", "b3_su_b4", "h2d", "d2h", "totale_b4", "tot_b3_su_b4")],
+             digits = c(0, 0, 2, 2, 2, 2, 2, 2, 2), row.names = FALSE,
+             col.names = c("tipo", "n", "B3 trasposta + kernel (ms)", "B4 kernel (ms)", "B3 / B4 calcolo",
+                           "B4 H→D (ms)", "B4 D→H (ms)", "B4 totale (ms)", "B3 / B4 totale"),
+             caption = "B4 contro B3 (mediane; sopra 1: B4 più veloce)")
+knitr::kable(rb4[, c("tipo", "n", "rapporto", "sp_b3", "sp_b4", "sp_b4_alloc")], digits = c(0, 0, 2, 2, 2, 2), row.names = FALSE,
+             col.names = c("tipo", "n", "kernel / H→D", "B3 / OpenMP", "B4 / OpenMP", "B4 con allocazione / OpenMP"),
+             caption = paste("Rapporto calcolo / copia e speedup su", lab_omp, "(sotto 1: GPU più lenta)"))
+```
+
+```{r grafico-b4, eval=ha_b4, fig.width=9, fig.height=4.5}
+cb4 <- do.call(rbind, calc_b4)
+g_b4 <- ggplot(cb4, aes(x = n, y = ns, colour = versione)) +
+  geom_line() + geom_point() +
+  scale_x_log10(breaks = N_B) + scale_y_log10() +
+  facet_wrap(~ tipo, scales = "free_y") +
+  labs(x = "n (scala log)", y = "ns per campione (scala log)", colour = NULL,
+       title = "Calcolo sulla GPU per campione: thread per serie (B3) contro warp per serie (B4)") +
+  theme_minimal() + theme(legend.position = "bottom")
+ggsave("../grafici/b4_calcolo.png", g_b4, width = 9, height = 4.5, dpi = 200)
+g_b4
+```
+
+**Risultato** (un lancio, 07/12). Correttezza: in double $\hat d$ e $\hat p$ identici alla CPU, errori $\le 7.4 \cdot 10^{-10}$ (entro `TOL`);
+sulla copia di verifica con le stesse correzioni stessa validazione con $M = 10\,007$ e `memcheck` senza errori ($M = 1000$).
+
+- **Il warp per serie migliora al crescere di $n$**, come atteso. In double il calcolo di B4 è circa 5 volte più lento di B3 a $n = 128$
+  (14.2 ms contro 2.7 ms di trasposta + kernel) e raggiunge B3 solo a $n = 8192$; sul totale B4 supera OpenMP da $n = 2048$ (1.03-1.16) ma resta sotto B3
+  fino a $n = 4096$. In float B4 raggiunge B3 già a $n = 512$-$1024$ e a $n = 8192$ il calcolo è circa 1.3 volte più veloce
+  (totale: 4.2 volte OpenMP contro 3.3 di B3).
+- **Perché le serie corte vanno male: una parte che non dipende da $n$.** In double il kernel di B4 non scende sotto circa 13-14 ms
+  ($n = 128$ e $256$). Prova (copia del kernel che salta Durbin-Levinson, `scelta_p` e Yule-Walker, $M = 10^4$, tempo del kernel in ms):
+
+| | $n = 128$ | $512$ | $2048$ | $8192$ |
+|---|---|---|---|---|
+| B4 double completo | 14.4 | 17.5 | 43.0 | 145.0 |
+| B4 double senza la parte per ordini | 8.3 | 12.7 | 38.2 | 140.3 |
+| B4 float completo | 1.7 | 2.9 | 9.0 | 26.8 |
+| B4 float senza la parte per ordini | 1.0 | 1.9 | 6.5 | 23.7 |
+
+  La parte per ordini costa circa 5-6 ms in double, quasi costante in $n$; in float 0.8-3 ms, crescente con $n$ (non spiegato,
+  un solo lancio: da ricontrollare). In B3 la stessa ricorsione è eseguita da
+  32 serie diverse in un'istruzione; in B4 i 32 lane la ripetono sulla stessa serie, quindi **costa 32 volte più istruzioni di warp**
+  (Amdahl: la parte sequenziale non si divide fra i lane, e in double ogni divisione e logaritmo usano le unità FP64 lente).
+  Il resto della parte fissa (circa 8 ms in double a $n = 128$) è, come ipotesi, il costo delle 22 riduzioni (110 shuffle per serie,
+  doppi in double) più l'occupancy bassa: il kernel usa **157 registri per thread** (B3: 125) e sta a **1 blocco per SM**
+  (8 warp per SM, con poco lavoro per warp a $n$ piccolo le latenze non si nascondono).
+- **Risposta alla domanda del professore**: sì, per il warp per serie servono serie lunghe. Con $n \ge 2048$ in float e $n = 8192$ in double
+  il warp per serie conviene; per $n \le 512$ conviene il thread per serie con la trasposta.
+- **Precisione in float molto migliore**: a $n = 8192$ $\hat p$ AIC diverso in 5 serie (B3: 97), BIC in 1 (B3: 37), errore su $\hat\phi$
+  $1.2 \cdot 10^{-2}$ (B3: 0.20). Ogni lane somma $n/32$ termini e le 32 somme parziali si combinano ad albero: l'errore di arrotondamento
+  cresce molto meno della somma sequenziale. Conferma l'ipotesi della sezione 4 (l'errore viene dalle somme lunghe in float).
+- **Copie**: H→D a 10-12.5 GB/s come B3, D→H 0.3-0.7 ms; il rapporto kernel / H→D è 2.8-14 in double e 1.0-3.2 in float, quindi anche qui
+  gli stream hanno senso. L'allocazione pinned vale 1-3.4 ripetizioni.
+
+Miglioramenti: la ripetizione della parte per ordini si toglie con B4b (7.1); la riduzione dei registri è provata in 7.1.
+
+## 7.1 B4b: la parte per ordini con un lane per serie (shared memory)
+
+Per togliere la ripetizione nei 32 lane, in B4b ogni warp prende un **gruppo di 32 serie** e lavora in due fasi:
+
+1. **tutto il warp, una serie alla volta** ($b = 0..31$): ADF e autocovarianze con le riduzioni, come B4; il lane 0 scrive le 11 $\hat\gamma$,
+   $N$ e $\hat d$ della serie nella riga $b$ di una tabella in shared memory (`gam[8][32][11]`, una tabella per warp del blocco:
+   24 KB per blocco in double);
+2. `__syncwarp()`, poi **ogni lane la sua serie**: il lane $b$ legge la riga $b$ e fa da solo Durbin-Levinson, `scelta_p` e Yule-Walker
+   (le funzioni seriali di `identificazione.h`), e scrive `out`; un secondo `__syncwarp()` prima del gruppo successivo (la tabella si riusa).
+
+Così la parte per ordini costa come in B3 (32 serie diverse per istruzione di warp). Grid-stride sui gruppi, blocchi da 256 thread
+(8 warp × 32 = 256 serie per blocco). Verifica: validazione identica a B4 (double e float), tabelle di $\hat p$ identiche a B4,
+`racecheck` e `memcheck` senza errori ($M = 1000$).
+
+```{r b4b, eval=ha_b4}
+f_b4b  <- tempo("B4b_identificazione")
+f_b4bf <- tempo("B4b_identificazione_float")
+if (file.exists(f_b4b) && file.exists(f_b4bf)) {
+  righe_b4b <- list(); calc_b4b <- list()
+  for (tipo in c("double", "float")) {
+    suf <- if (tipo == "float") "_float" else ""
+    f3  <- if (tipo == "float") f_b3f else f_b3
+    f4  <- if (tipo == "float") f_b4f else f_b4
+    f4b <- if (tipo == "float") f_b4bf else f_b4b
+    c3  <- med_v(f3, paste0("B3", suf, "_trasp")) + med_v(f3, paste0("B3", suf, "_kernel"))
+    k4  <- med_v(f4,  paste0("B4", suf, "_kernel"));  t4  <- med_v(f4,  paste0("B4", suf, "_totale"))
+    k4b <- med_v(f4b, paste0("B4b", suf, "_kernel")); t4b <- med_v(f4b, paste0("B4b", suf, "_totale"))
+    t3  <- med_v(f3, paste0("B3", suf, "_totale"))
+    righe_b4b[[tipo]] <- data.frame(tipo = tipo, n = N_B, calc_b3 = c3 * 1e3, kernel_b4 = k4 * 1e3, kernel_b4b = k4b * 1e3,
+                                    b4_su_b4b = k4 / k4b, b3_su_b4b = c3 / k4b,
+                                    sp_b3 = t_omp_b / t3, sp_b4 = t_omp_b / t4, sp_b4b = t_omp_b / t4b)
+    calc_b4b[[tipo]] <- data.frame(tipo = paste("GPU in", tipo), versione = "B4b: kernel (warp per serie, ordini per lane)",
+                                   n = N_B, ns = k4b / (M * N_B) * 1e9)
+  }
+  rb4b <- do.call(rbind, righe_b4b)
+  print(knitr::kable(rb4b, digits = c(0, 0, 2, 2, 2, 2, 2, 2, 2, 2), row.names = FALSE,
+               col.names = c("tipo", "n", "B3 trasposta + kernel (ms)", "B4 kernel (ms)", "B4b kernel (ms)", "B4 / B4b", "B3 / B4b",
+                             "B3 / OpenMP", "B4 / OpenMP", "B4b / OpenMP"),
+               caption = paste("B4b contro B4 e B3 (calcolo sulla GPU; speedup sul totale rispetto a", lab_omp, ")")))
+  cb <- rbind(do.call(rbind, calc_b4), do.call(rbind, calc_b4b))
+  g_b4b <- ggplot(cb, aes(x = n, y = ns, colour = versione)) +
+    geom_line() + geom_point() +
+    scale_x_log10(breaks = N_B) + scale_y_log10() +
+    facet_wrap(~ tipo, scales = "free_y") +
+    labs(x = "n (scala log)", y = "ns per campione (scala log)", colour = NULL,
+         title = "Calcolo sulla GPU per campione: B3, B4 e B4b") +
+    theme_minimal() + theme(legend.position = "bottom", legend.direction = "vertical")
+  ggsave("../grafici/b4b_calcolo.png", g_b4b, width = 9, height = 5, dpi = 200)
+  print(g_b4b)
+} else cat("Sezione 7.1 saltata: servono", f_b4b, "e", f_b4bf, "\n")
+```
+
+**Risultato** (un lancio, 07/12).
+
+- **La previsione tiene**: a $n = 128$ il kernel scende da 14.1 a 9.1 ms in double, vicino agli 8.3 ms di B4 senza la parte per ordini;
+  in float da 1.49 a 0.88 ms. Il guadagno su B4 è 1.1-1.6 volte per $n \le 1024$ in double e 1.1-1.7 in float, e si riduce al crescere
+  di $n$, dove domina la parte delle somme (uguale nelle due versioni).
+- **Float: B4b è la versione più veloce da $n = 256$** (totale 4.1-5.3 volte OpenMP; B3 3.0-5.1); il calcolo sulla GPU è 1.06-1.8 volte
+  più veloce di B3 da $n = 256$. A $n = 128$ resta meglio B3.
+- **Double: B3 resta la versione migliore fino a $n = 4096$**; B4b arriva circa alla parità con OpenMP da $n = 256$ (0.95-1.14),
+  B4 e B4b superano B3 solo a $n = 8192$. In double a $n$ grande B4b è un po' più lento di B4 (150 contro 145 ms a $n = 8192$);
+  ipotesi: sbilanciamento del carico, 313 gruppi di 32 serie su 112 warp (alcuni warp ne fanno 3, altri 2), contro 10 000 serie su 112 warp in B4.
+- **Registri e occupancy.** B4b usa ancora 153 registri per thread (1 blocco per SM): il numero di registri è quello del punto del kernel
+  che ne usa di più, cioè la fase 2, dove ogni lane costruisce l'intera struct `Identifica` (44 valori). Prova su una copia in cui la fase 2
+  scrive direttamente in `out[i]` in memoria globale (risultati identici):
+
+| | registri | blocchi per SM | kernel $n = 128$ (ms) | kernel $n = 8192$ (ms) |
+|---|---|---|---|---|
+| B4b double | 153 | 1 | 8.9 | 149.8 |
+| B4b double, scrittura diretta | 106 | 2 | 9.1 | 149.7 |
+| B4b float | — | 1 | 0.87 | 23.9 |
+| B4b float, scrittura diretta | 70 | 3 | 1.17 | 24.3 |
+
+  (un lancio, $M = 10\,007$.) In double l'occupancy doppia non cambia nulla: ipotesi, il limite è la potenza di calcolo FP64 (1/32 del float),
+  non le latenze. In float la versione con più occupancy è più lenta, fino al 35% a $n = 128$: `durbin_levinson` legge e riscrive i
+  coefficienti in memoria globale a ogni passo, con accessi sparsi (ogni lane in una struct diversa). Alzare l'occupancy non basta se
+  il prezzo sono accessi alla memoria globale.
+
+**Scelta per la versione finale (da confermare con il lancio finale)**: in float la mappatura warp per serie con la parte per ordini per lane
+(B4b) per $n \ge 256$; in double il thread per serie con la trasposta (B3) fino a $n = 4096$.
+
+# 8. B5: conteggi sulla GPU (atomics, warp aggregation, block aggregation)
+
+Fino a B4b ogni serie rimanda all'host la sua struct `Identifica` e `registra` costruisce sull'host l'istogramma `Accumulatori`
+(distribuzione di $\hat p$ per classe, serie con $\hat p = p$, somma degli errori su $\hat\phi$, esclusi, costanti). B5 è B3 con
+quattro varianti dei conteggi (`-DCONTEGGI`, un solo file; teoria in `docs/06_identificazione.md`, §13):
+
+| variante | dove si conta | copie |
+|---|---|---|
+| `host` | `registra` sull'host, cronometrato (riga `_registra`) | D→H di `out` e $\hat d$ (≈ 3.7 MB in double) |
+| `atomic` | `atomicAdd` in memoria globale, ≈ 3 per serie | H→D dei meta (0.5 MB), D→H degli accumulatori (2.7 KB) |
+| `warp` | warp aggregation: `__match_any_sync` + `__popc` (un atomic per gruppo di lane con la stessa cella), `__ballot_sync`, cooperative groups per `err_somma` | come `atomic` |
+| `blocco` | block aggregation: istogramma in shared per blocco, poi un atomic per cella non nulla del blocco | come `atomic` |
+
+Il `_totale` arriva fino agli accumulatori pronti sull'host: per `host` comprende copia D→H di `out` e `registra`, quindi il confronto
+fra le quattro varianti è a parità di risultato. Il totale di B3 (sezione 6) invece **non** comprende `registra`.
+
+```{r b5-lettura}
+V_B5 <- c("host", "atomic", "warp", "blocco")
+f_b5 <- function(tipo, v) tempo(paste0("B5_identificazione", if (tipo == "float") "_float" else "", "_", v))
+ha_b5 <- ha_b3 && all(file.exists(c(sapply(V_B5, function(v) f_b5("double", v)), sapply(V_B5, function(v) f_b5("float", v)))))
+if (!ha_b5) cat("Sezione 8 saltata: mancano i CSV di B5 (o quelli della sezione 6)\n")
+```
+
+```{r b5, eval=ha_b5}
+righe_b5 <- list(); tot_b5 <- list()
+for (tipo in c("double", "float")) {
+  suf <- if (tipo == "float") "_float" else ""
+  f3  <- if (tipo == "float") f_b3f else f_b3
+  t3  <- med_v(f3, paste0("B3", suf, "_totale"))
+  for (v in V_B5) {
+    f <- f_b5(tipo, v); pre <- paste0("B5", suf, "_", v)
+    reg <- if (v == "host") med_v(f, paste0(pre, "_registra")) else rep(0, length(N_B))
+    righe_b5[[paste(tipo, v)]] <- data.frame(
+      tipo = tipo, variante = v, n = N_B,
+      h2d = med_v(f, paste0(pre, "_h2d")) * 1e3, kernel = med_v(f, paste0(pre, "_kernel")) * 1e3,
+      d2h = med_v(f, paste0(pre, "_d2h")) * 1e3, registra = reg * 1e3,
+      totale = med_v(f, paste0(pre, "_totale")) * 1e3, b3 = t3 * 1e3)
+  }
+}
+rb5 <- do.call(rbind, righe_b5)
+rb5$sp_omp <- t_omp_b[match(rb5$n, N_B)] * 1e3 / rb5$totale
+host_tot <- subset(rb5, variante == "host", c(tipo, n, totale)); names(host_tot)[3] <- "tot_host"
+rb5 <- merge(rb5, host_tot, by = c("tipo", "n"))
+rb5$host_su_var <- rb5$tot_host / rb5$totale
+rb5$variante <- factor(rb5$variante, levels = V_B5)
+rb5 <- rb5[order(rb5$tipo, rb5$n, rb5$variante), ]
+
+knitr::kable(subset(rb5, variante == "host", c(tipo, n, kernel, d2h, registra, totale, b3)), digits = 2, row.names = FALSE,
+             col.names = c("tipo", "n", "kernel (ms)", "D→H out + d̂ (ms)", "registra host (ms)", "totale (ms)", "totale B3 (ms)"),
+             caption = "B5 host: quanto costano i conteggi sull'host (mediane)")
+w_k <- reshape(rb5[, c("tipo", "n", "variante", "kernel")], idvar = c("tipo", "n"), timevar = "variante", direction = "wide")
+w_t <- reshape(rb5[, c("tipo", "n", "variante", "totale")], idvar = c("tipo", "n"), timevar = "variante", direction = "wide")
+w_s <- reshape(rb5[, c("tipo", "n", "variante", "sp_omp")], idvar = c("tipo", "n"), timevar = "variante", direction = "wide")
+knitr::kable(w_k, digits = 2, row.names = FALSE, col.names = c("tipo", "n", V_B5),
+             caption = "B5: tempo del kernel per variante (ms)")
+knitr::kable(merge(w_t, w_s, by = c("tipo", "n")), digits = 2, row.names = FALSE,
+             col.names = c("tipo", "n", paste("totale", V_B5, "(ms)"), paste(V_B5, "/ OpenMP")),
+             caption = paste("B5: totale fino agli accumulatori pronti e speedup su", lab_omp))
+```
+
+```{r grafico-b5, eval=ha_b5, fig.width=9, fig.height=4.5}
+g_b5 <- ggplot(rb5, aes(x = n, y = host_su_var, colour = variante)) +
+  geom_hline(yintercept = 1, colour = "grey50") +
+  geom_line() + geom_point() +
+  scale_x_log10(breaks = N_B) +
+  facet_wrap(~ paste("GPU in", tipo)) +
+  labs(x = "n (scala log)", y = "totale host / totale variante (sopra 1: meglio di host)", colour = "conteggi",
+       title = "B5: guadagno dei conteggi sulla GPU rispetto a registra sull'host") +
+  theme_minimal() + theme(legend.position = "bottom")
+ggsave("../grafici/b5_conteggi.png", g_b5, width = 9, height = 4.5, dpi = 200)
+g_b5
+```
+
+**Risultato** (un lancio, 08/12). Correttezza: le quattro varianti danno tabelle, validazione e accumulatori identici fra loro e a B3
+(double: tutto identico alla CPU; float: come B3 float); gli accumulatori della GPU coincidono con `registra` sull'host
+(conteggi identici, `err_somma` entro $10^{-9}$ relativo). `memcheck`, `racecheck`, `synccheck` senza errori su warp e blocco.
+
+- **Quanto costano i conteggi sull'host** (variante `host`): copia D→H di `out` 0.56-0.66 ms in double e 0.28-0.48 in float, più
+  `registra` 0.28-0.33 ms in double e 0.16-0.21 in float. Circa 0.9 ms in double e 0.5 in float, **costante in $n$**: a $n = 128$ è il
+  16% del totale in double e il 28% in float, a $n = 8192$ meno dell'1%.
+- **Conteggi sulla GPU (`atomic` e `blocco`)**: la copia D→H scende a 0.06-0.25 ms (solo gli accumulatori; resta la latenza della copia),
+  la copia H→D dei meta costa ≈ 0.05-0.15 ms in più (0.5 MB a 11 GB/s ≈ 0.05 ms). A $n = 128$ il totale scende da 5.16 a 3.72 ms in double (1.39 volte) e da 1.72 a
+  1.44 ms in float (1.19 volte); da $n = 1024$ le differenze sono entro il 3% (rumore di un lancio).
+- **Gli atomics costano poco: aggregarli non serve.** Il kernel `atomic` e quello `blocco` hanno lo stesso tempo (entro il 3%).
+  Ipotesi: con 2-4 atomics per serie contro migliaia di operazioni di calcolo, e serie che finiscono in momenti diversi, la contesa
+  sulle celle è bassa; 528 + 96 celle sparse riducono ancora le collisioni.
+- **La warp aggregation peggiora**: kernel più lento del 6-8% in double e del 20-28% in float per $n = 1024$-$4096$ (uguale a
+  $n = 8192$). Per ogni serie fa sempre 2 `__match_any_sync`, 2 `labeled_partition` + `reduce` e 2 `__ballot_sync` con tutto il
+  warp, anche quando non c'è contesa da risparmiare (ipotesi).
+- **Anomalie da ricontrollare**: (1) in double il kernel della variante `host`, che non conta nulla, a $n \le 512$ è più lento di
+  `atomic` e `blocco` (3.20 contro 2.53 ms a $n = 128$) e di B3 (2.59): stesso codice di calcolo, codice macchina diverso (ipotesi:
+  allocazione dei registri; le varianti con conteggi usano il doppio di stack, 872 contro 456 byte). (2) In float il kernel di tutte
+  le varianti B5 è circa il 15% più lento di B3 a $n = 8192$ (41 contro 35.7 ms), anche `host`: la differenza viene dalla struttura del
+  kernel di B5 (grid-stride uniforme, copia locale di `Identifica`, `__launch_bounds__`), non dai conteggi (ipotesi).
+- **Speedup su OpenMP** con i conteggi compresi: variante `blocco` 1.02-1.77 in double e 2.8-4.7 in float.
+
+**Scelta per la versione finale**: conteggi sulla GPU con atomics semplici (o block aggregation, equivalente): il guadagno vale per le
+serie corte, dove la copia di `out` e `registra` pesano; la warp aggregation non conviene con questo carico.
+
+# 9. B6: blocchi di serie e stream
+
+B6 è B5 `atomic` con le $M$ serie divise in blocchi di $B$ (teoria in `docs/06_identificazione.md`, §14). Il blocco $b$ va allo stream
+$b \bmod S$; nello stream si susseguono copia H→D, trasposta e kernel. Con $S > 1$ la copia di un blocco può avvenire durante il calcolo
+di un altro. Ogni stream ha i suoi buffer sulla GPU e il suo accumulatore, quindi la memoria della GPU dipende da $S \cdot B$ e non da $M$.
+
+| configurazione | a cosa serve |
+|---|---|
+| 1 stream, $B = 10\,000$ | **riferimento**: nessuna sovrapposizione, blocchi grandi che riempiono la GPU |
+| 1 stream, $B = 5000$ | quanto costa rimpicciolire i blocchi senza stream |
+| 3 stream, $B = 5000$ | stream con blocchi medi |
+| 3 stream, $B = 2500$ | stream con blocchi piccoli |
+
+Il file contiene $10^4$ serie: con $M = 10^5$ i blocchi rileggono dall'inizio lo stesso buffer pinned. Il confronto resta onesto perché ogni
+blocco passa comunque su PCIe. Resta fuori dal tempo il caricamento di dati nuovi nel buffer (per esempio da disco).
+
+```{r b6-lettura}
+CONF_B6 <- data.frame(S = c(1, 1, 3, 3), B = c(10000, 5000, 5000, 2500))
+CONF_B6$nome <- sprintf("S = %d, B = %d", CONF_B6$S, CONF_B6$B)
+M_B6 <- c(10000, 100000)
+# %d di sprintf vuole interi: 100000 con %s diventerebbe 1e+05
+f_b6 <- function(tipo, S, m, B) trova("../risultati_tempi",
+  sprintf("B6_identificazione%s_atomic_S%d_M%d_B%d.csv", if (tipo == "float") "_float" else "",
+          as.integer(S), as.integer(m), as.integer(B)))
+comb_b6 <- merge(merge(CONF_B6, data.frame(M = M_B6)), data.frame(tipo = c("double", "float")))
+comb_b6$file <- mapply(f_b6, comb_b6$tipo, comb_b6$S, comb_b6$M, comb_b6$B)
+ha_b6 <- ha_b5 && all(file.exists(comb_b6$file))
+if (!ha_b6) cat("Sezione 9 saltata: mancano i CSV di B6 (o quelli della sezione 8)\n")
+```
+
+```{r b6, eval=ha_b6}
+rb6 <- do.call(rbind, lapply(seq_len(nrow(comb_b6)), function(i) {
+  x <- comb_b6[i, ]
+  pre <- paste0("B6", if (x$tipo == "float") "_float" else "", "_atomic")
+  data.frame(tipo = x$tipo, M = x$M, nome = x$nome, n = N_B,
+             totale = med_v(x$file, paste0(pre, "_totale")) * 1e3,
+             alloc  = med_v(x$file, paste0(pre, "_alloc_pinned"), tutte = TRUE) * 1e3)
+}))
+rb6$nome <- factor(rb6$nome, levels = CONF_B6$nome)
+rif_b6 <- subset(rb6, nome == CONF_B6$nome[1], c(tipo, M, n, totale)); names(rif_b6)[4] <- "t_rif"
+rb6 <- merge(rb6, rif_b6, by = c("tipo", "M", "n"))
+rb6$guadagno <- rb6$t_rif / rb6$totale
+rb6 <- rb6[order(rb6$tipo, rb6$M, rb6$n, rb6$nome), ]
+
+# OpenMP con M = 100 000, stessa configurazione usata per M = 10 000 (NA se il file manca)
+f_omp5 <- trova("../risultati_tempi", "B6_identificazione_openmp_M100000.csv")
+t_omp_m5 <- if (file.exists(f_omp5)) {
+  o5 <- subset(read.csv(f_omp5), rep > 0 & schedule == SCELTA$schedule & threads == SCELTA$threads)
+  a5 <- aggregate(tempo_s ~ n, o5, median)
+  a5$tempo_s[match(N_B, a5$n)]
+} else rep(NA_real_, length(N_B))
+
+# solo calcolo sulla GPU (kernel + trasposta di B5 atomic, riscalati a M): circa il minimo se le copie fossero gratis
+calc_b6 <- do.call(rbind, lapply(c("double", "float"), function(tipo) {
+  pre <- paste0("B5", if (tipo == "float") "_float" else "", "_atomic"); f <- f_b5(tipo, "atomic")
+  data.frame(tipo = tipo, n = N_B, calcolo = (med_v(f, paste0(pre, "_kernel")) + med_v(f, paste0(pre, "_trasp"))) * 1e3)
+}))
+w6 <- reshape(rb6[, c("tipo", "M", "n", "nome", "totale")], idvar = c("tipo", "M", "n"), timevar = "nome", direction = "wide")
+names(w6) <- sub("^totale\\.", "", names(w6))
+w6 <- merge(w6, calc_b6, by = c("tipo", "n"))
+w6$calcolo  <- w6$calcolo * w6$M / M
+w6$guadagno <- w6[["S = 1, B = 10000"]] / w6[["S = 3, B = 5000"]]
+w6$sp_omp   <- ifelse(w6$M == M, t_omp_b[match(w6$n, N_B)], t_omp_m5[match(w6$n, N_B)]) * 1e3 / w6[["S = 3, B = 5000"]]
+w6 <- w6[order(w6$tipo, w6$M, w6$n), c("tipo", "M", "n", CONF_B6$nome, "calcolo", "guadagno", "sp_omp")]
+knitr::kable(subset(w6, M == 10000, -M), digits = 2, row.names = FALSE,
+             col.names = c("tipo", "n", CONF_B6$nome, "solo calcolo", "guadagno stream", "su OpenMP"),
+             caption = "B6, M = 10 000: totale (ms, mediane); guadagno = (S = 1, B = 10000) / (S = 3, B = 5000)")
+knitr::kable(subset(w6, M == 100000, -M), digits = 2, row.names = FALSE,
+             col.names = c("tipo", "n", CONF_B6$nome, "solo calcolo", "guadagno stream", "su OpenMP"),
+             caption = "B6, M = 100 000: totale (ms, mediane); OpenMP misurato con M = 100 000")
+knitr::kable(data.frame(N_B, t_omp_b * 1e3, t_omp_m5 * 1e3, t_omp_m5 / t_omp_b / 10), digits = c(0, 1, 1, 2),
+             col.names = c("n", "M = 10 000 (ms)", "M = 100 000 (ms)", "rapporto / 10"),
+             caption = paste(lab_omp, "ai due M: 1 nell'ultima colonna = tempo proporzionale a M"))
+```
+
+```{r grafico-b6, eval=ha_b6, fig.width=9, fig.height=5.5}
+g_b6 <- ggplot(subset(rb6, nome != CONF_B6$nome[1]), aes(x = n, y = guadagno, colour = nome)) +
+  geom_hline(yintercept = 1, colour = "grey50") +
+  geom_line() + geom_point() +
+  scale_x_log10(breaks = N_B) +
+  facet_grid(paste("M =", format(M, big.mark = " ", scientific = FALSE, trim = TRUE)) ~ paste("GPU in", tipo)) +
+  labs(x = "n (scala log)", y = "tempo del riferimento / tempo (sopra 1: meglio)", colour = NULL,
+       title = "B6: guadagno rispetto a 1 stream con B = 10 000") +
+  theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(size = 7))
+ggsave("../grafici/b6_stream.png", g_b6, width = 9, height = 5.5, dpi = 200)
+g_b6
+```
+
+## 9.1 Sovrapposizione di copie e kernel
+
+Traccia raccolta con `nvprof` (double, $M = 40\,000$, $B = 5000$: 8 blocchi su 3 stream). Serve a vedere **quando** avvengono le operazioni:
+le durate sotto profiler non si usano come misure di tempo.
+
+```{r traccia-b6-lettura}
+f_tr <- trova("../risultati_tempi", "traccia_B6.csv")
+ha_tr <- file.exists(f_tr)
+if (!ha_tr) cat("Grafico saltato: manca", f_tr, "\n")
+```
+
+```{r traccia-b6, eval=ha_tr, fig.width=9, fig.height=3.8}
+# parametri del lancio tracciato
+TR_M <- 40000; TR_B <- 5000; TR_LUNG <- c(128, 256, 512, 1024, 2048, 4096, 8192)
+TR_N <- 4096; TR_REP <- 3; PASSATE <- 11          # 10 ripetizioni + la passata di validazione
+
+righe <- readLines(f_tr)
+righe <- righe[which(startsWith(righe, '"Start"'))[1]:length(righe)]   # salta gli avvisi di nvprof
+tr <- read.csv(text = righe[-2], check.names = FALSE)                 # la riga 2 contiene le unita' (ms)
+tr <- data.frame(inizio = as.numeric(tr$Start), fine = as.numeric(tr$Start) + as.numeric(tr$Duration),
+                 stream = as.character(tr$Stream), nome = tr$Name)
+tr$op <- ifelse(grepl("HtoD", tr$nome), "copia H→D",
+         ifelse(startsWith(tr$nome, "trasposta"), "trasposta",
+         ifelse(startsWith(tr$nome, "kernel_identificazione"), "kernel identificazione", NA)))
+tr <- tr[!is.na(tr$op), ]
+tr <- tr[order(tr$inizio), ]
+ker <- tr[tr$op == "kernel identificazione", ]
+n_bl <- ceiling(TR_M / TR_B)
+stopifnot(nrow(ker) == length(TR_LUNG) * PASSATE * n_bl)               # il file corrisponde ai parametri
+prima <- ((match(TR_N, TR_LUNG) - 1) * PASSATE + TR_REP) * n_bl        # kernel lanciati prima della ripetizione scelta
+fine_prec <- max(ker$fine[seq_len(prima)])
+fine_rep  <- max(ker$fine[prima + seq_len(n_bl)])
+tr <- tr[tr$inizio >= fine_prec & tr$inizio < fine_rep, ]
+t0 <- min(tr$inizio); tr$inizio <- tr$inizio - t0; tr$fine <- tr$fine - t0
+
+# lunghezza totale di un insieme di intervalli, contando una volta sola le parti comuni
+unione <- function(a, b) {
+  o <- order(a); a <- a[o]; b <- b[o]
+  tot <- 0; fin <- -Inf
+  for (i in seq_along(a)) { tot <- tot + max(0, b[i] - max(a[i], fin)); fin <- max(fin, b[i]) }
+  tot
+}
+cp <- tr$op == "copia H→D"
+t_cop <- unione(tr$inizio[cp], tr$fine[cp]); t_gpu <- unione(tr$inizio[!cp], tr$fine[!cp]); t_tot <- unione(tr$inizio, tr$fine)
+durata <- max(tr$fine)
+knitr::kable(data.frame(durata, t_cop, 100 * (t_cop + t_gpu - t_tot) / t_cop, 100 * t_gpu / durata), digits = c(0, 0, 0, 0),
+             col.names = c("durata (ms)", "copie (ms)", "copie sovrapposte al calcolo (%)", "tempo con GPU in calcolo (%)"),
+             caption = sprintf("Traccia B6, n = %d, una ripetizione", TR_N))
+
+tr$stream <- factor(tr$stream, levels = rev(sort(unique(tr$stream))),
+                    labels = rev(paste("stream", seq_along(unique(tr$stream)) - 1)))
+tr$op <- factor(tr$op, levels = c("copia H→D", "trasposta", "kernel identificazione"))
+g_tr <- ggplot(tr, aes(y = stream, yend = stream, x = inizio, xend = fine, colour = op)) +
+  geom_segment(linewidth = 9) +
+  scale_colour_manual(values = c("copia H→D" = "#E69F00", "trasposta" = "#999999", "kernel identificazione" = "#0072B2")) +
+  labs(x = "tempo dall'inizio della ripetizione (ms)", y = NULL, colour = NULL,
+       title = sprintf("B6: %d blocchi da %d serie su 3 stream (n = %d, double)", n_bl, TR_B, TR_N)) +
+  theme_minimal() + theme(legend.position = "bottom")
+ggsave("../grafici/b6_traccia_stream.png", g_tr, width = 9, height = 3.8, dpi = 200)
+g_tr
+```
+
+## 9.2 Risultati
+
+Un lancio, 10/12. **Correttezza**: in double tutto identico alla CPU in tutte le configurazioni, anche con $M = 10^5$; in float come B3 (con
+$M = 10^5$ le serie diverse sono 10 volte quelle di $M = 10^4$, perché sono le stesse serie ripetute).
+
+- **Gli stream convengono se i blocchi sono tanti.** Con $M = 10^5$ (20 blocchi) 3 stream con $B = 5000$ sono **1.43-1.48 volte** più veloci del
+  riferimento in double e **1.39-1.66** in float. Con $M = 10^4$ i blocchi sono solo 2 e il guadagno scende a 1.04-1.11 in double
+  e 1.07-1.16 in float (in double i lanci variano: la stessa configurazione rimisurata in B7, sezione 10, dà 1.10-1.18).
+- **Rispetto a OpenMP con $M = 10^5$** (misurato): 1.6-1.8 volte in double, 4.5-6.0 in float. Il tempo OpenMP **non** è proporzionale a $M$ per le
+  serie corte: a $n = 128$ è solo 6.5 volte quello di $M = 10^4$, invece di 10. Ipotesi: con poche serie corte pesano i costi fissi dei 12 thread.
+  Per questo a $n$ piccolo lo speedup OpenMP-GPU con $M = 10^4$ è più alto (2.0 contro 1.8 in double).
+- **Perché: le copie si nascondono dietro il calcolo.** Nella traccia circa l'88% del tempo di copia avviene mentre la GPU calcola: resta
+  scoperta la prima copia, che è 1 su 8 (12.5%), e la GPU calcola per circa il 96% del tempo. Con $M = 10^5$ il totale è vicino al solo calcolo
+  (colonna "solo calcolo").
+- **Anche i kernel si sovrappongono**: nella traccia ce ne sono almeno due attivi per circa il 60% del tempo. Per questo in double il totale scende
+  anche un po' sotto "solo calcolo", misurato con blocchi da 10 000 serie. Ipotesi: con $B = 10\,000$ i 28 blocchi di thread (7168 thread)
+  fanno due giri del grid-stride e nel secondo lavorano solo 2832 thread; con kernel di stream diversi quei posti si riempiono.
+- **La dimensione del blocco conta.** $B = 2500$ è più lento di $B = 5000$ (a $M = 10^5$ dell'8-9% in double, del 14-27% in float): un kernel
+  lancia solo 10 blocchi di thread, quindi due kernel insieme non riempiono i 28 posti della GPU in double (ipotesi). Con 1 stream, $B = 5000$ costa
+  il 21-25% in più di $B = 10\,000$ in double: per questo il riferimento è $B = 10\,000$, altrimenti il guadagno degli stream sarebbe gonfiato.
+- **Il criterio del professore** (stream se calcolo $\ge$ copia) è confermato: calcolo / copia vale 2.7-3.2 in double e 1.3-1.6 in float (sezione 6).
+- **Memoria pinned**: non cresce più come $M$ volte i dati, perché il buffer contiene solo le serie del file. Per $n \ge 2048$ il costo è simile fra
+  $M = 10^4$ e $10^5$, e con $M$ grande si ammortizza.
+- **Primo lancio a freddo**: il primo programma eseguito dopo una pausa è più lento per $n \le 512$ (a $n = 128$ in double 4.2 contro 3.3 ms, effetto
+  riprodotto). Va scartato; la causa non è verificata (ipotesi: la GPU esce dal risparmio energetico). Potrebbe essere lo stesso effetto visto in B5
+  `host` per $n \le 512$ (sezione 8).
+
+**Scelta per la versione finale**: 3 stream con $B = 5000$.
+
+# 10. B7: CUDA Graph
+
+In B6 l'host risottomette tutte le operazioni a ogni ripetizione: 4 per blocco (2 copie, trasposta, kernel) più 2 per stream (azzeramento e
+copia dell'accumulatore). B7 le cattura una volta per $n$ in un **CUDA Graph** e poi lancia l'intera ripetizione con una sola chiamata
+(teoria in `docs/06_identificazione.md`, §15). Il confronto è fra due compilazioni dello stesso file: `graph` e `stream` (cioè B6).
+
+Si misurano due dimensioni dei blocchi, sempre con 3 stream: $B = 5000$ (la scelta di B6) e $B = 625$ (molti kernel brevi, il caso più favorevole al
+graph).
+
+| $M$ | $B$ | blocchi | operazioni per ripetizione |
+|---|---|---|---|
+| $10^4$ | 5000 | 2 | 14 |
+| $10^4$ | 625 | 16 | 70 |
+| $10^5$ | 5000 | 20 | 86 |
+| $10^5$ | 625 | 160 | 646 |
+
+Tempi: **totale** (fino agli accumulatori sommati sull'host), **lancio** (solo la sottomissione da parte dell'host, compreso nel totale) e
+**cattura** (cattura + istanza del grafo, una volta per $n$, fuori dal totale).
+
+```{r b7-lettura}
+f_b7 <- function(modo, tipo, m, B) trova("../risultati_tempi",
+  sprintf("B7_identificazione%s_atomic_%s_S3_M%d_B%d.csv", if (tipo == "float") "_float" else "", modo, as.integer(m), as.integer(B)))
+comb_b7 <- expand.grid(B = c(5000, 625), M = M_B6, tipo = c("double", "float"), stringsAsFactors = FALSE)
+file_b7 <- c(mapply(f_b7, "stream", comb_b7$tipo, comb_b7$M, comb_b7$B), mapply(f_b7, "graph", comb_b7$tipo, comb_b7$M, comb_b7$B))
+ha_b7 <- ha_b6 && all(file.exists(file_b7))
+if (!ha_b7) cat("Sezione 10 saltata: mancano i CSV di B7 (o quelli della sezione 9)\n")
+```
+
+```{r b7, eval=ha_b7, results='asis'}
+rb7 <- do.call(rbind, lapply(seq_len(nrow(comb_b7)), function(i) {
+  x <- comb_b7[i, ]
+  pre <- paste0("B7", if (x$tipo == "float") "_float" else "", "_atomic_")
+  leggi <- function(modo, cosa, tutte = FALSE)
+    med_v(f_b7(modo, x$tipo, x$M, x$B), paste0(pre, modo, "_", cosa), tutte) * 1e3
+  data.frame(tipo = x$tipo, M = x$M, B = x$B, n = N_B,
+             tot_s = leggi("stream", "totale"), tot_g = leggi("graph", "totale"),
+             lan_s = leggi("stream", "lancio"), lan_g = leggi("graph", "lancio"),
+             cattura = leggi("graph", "cattura", tutte = TRUE))
+}))
+rb7$guadagno <- rb7$tot_s / rb7$tot_g
+for (m in M_B6) for (b in c(5000, 625))
+  cat("\n", knitr::kable(subset(rb7, M == m & B == b, c(tipo, n, tot_s, tot_g, guadagno, lan_s, lan_g, cattura)),
+                     digits = c(0, 0, 2, 2, 3, 3, 3, 3), row.names = FALSE,
+                     col.names = c("tipo", "n", "totale stream", "totale graph", "stream / graph", "lancio stream", "lancio graph", "cattura"),
+                     caption = sprintf("B7, M = %d, B = %d (ms, mediane)", as.integer(m), as.integer(b)), format = "pipe"), "\n", sep = "\n")
+```
+
+```{r grafico-b7, eval=ha_b7, fig.width=9, fig.height=5.5}
+rb7$lab_B <- factor(sprintf("B = %d", as.integer(rb7$B)), levels = c("B = 5000", "B = 625"))
+g_b7 <- ggplot(rb7, aes(x = n, y = guadagno, colour = lab_B)) +
+  geom_hline(yintercept = 1, colour = "grey50") +
+  geom_line() + geom_point() +
+  scale_x_log10(breaks = N_B) +
+  facet_grid(paste("M =", format(M, big.mark = " ", scientific = FALSE, trim = TRUE)) ~ paste("GPU in", tipo)) +
+  labs(x = "n (scala log)", y = "totale stream / totale graph (sopra 1: meglio graph)", colour = NULL,
+       title = "B7: guadagno del CUDA Graph rispetto agli stream") +
+  theme_minimal() + theme(legend.position = "bottom", axis.text.x = element_text(size = 7))
+ggsave("../grafici/b7_graph.png", g_b7, width = 9, height = 5.5, dpi = 200)
+g_b7
+```
+
+**Risultati** (un lancio, 10/12). **Correttezza**: come B6 in tutte le configurazioni; anche gli accumulatori calcolati dal grafo coincidono con
+`registra` sull'host.
+
+- **Con $B = 5000$ il graph non cambia il totale**: differenze entro l'1% in double ed entro il 3% in float, in entrambi i versi. L'host
+  sottomette più in fretta (a $M = 10^5$ da circa 0.6-1.2 a 0.25-0.45 ms), ma lo fa mentre la GPU sta già lavorando: il tempo risparmiato non
+  si vede nel totale.
+- **Con $B = 625$ il graph aiuta le serie corte**: a $n = 128$ guadagna il 16% in float e il 4-8% in double, a $n = 256$ il 6-8% e il 4-5%. Da
+  $n = 2048$ la differenza è entro il 2%. Con kernel brevi la GPU resta più spesso in attesa dell'host, quindi la sottomissione pesa: a $M = 10^5$ e
+  $n = 128$ in float il lancio con gli stream dura 3.6 ms su 17.6 di totale, con il graph 2.0.
+- **Non basta a rendere convenienti i blocchi piccoli**: a $M = 10^5$ e $n = 128$ in float $B = 625$ con il graph impiega 15.2 ms, $B = 5000$ con gli
+  stream 7.4.
+- **La cattura costa poco**: 0.15-0.35 ms con $B = 5000$ e 1-2 ms con $B = 625$ a $M = 10^5$ (di più per il primo $n$, 1.2-3.6 ms). Va però pagata a
+  ogni cambio di $n$, quindi serve solo se lo stesso lavoro si ripete.
+
+**Scelta per la versione finale**: gli stream di B6, senza graph. Danno lo stesso tempo, il codice è più semplice e nell'uso reale le serie si
+analizzano una volta sola. Il graph avrebbe senso con kernel molto brevi ripetuti tante volte.

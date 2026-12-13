@@ -1,0 +1,884 @@
+---
+title: "Procedura di Box-Jenkins in parallelo su serie temporali"
+subtitle: "Programmazione su architetture parallele: relazione del progetto"
+author: "Marinato Federico (matricola 157893)"
+date: "A.A. 2025/2026"
+lang: it
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    fig_caption: true
+  pdf_document:
+    toc: true
+    number_sections: true
+    latex_engine: xelatex
+    fig_caption: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "85%")
+library(ggplot2)
+# cerca un file prima nella cartella indicata, poi in quella del documento
+trova <- function(cartella, nome) {
+  candidati <- c(file.path(cartella, nome), nome)
+  c(candidati[file.exists(candidati)], candidati[1])[1]
+}
+```
+
+# Problema e concetti teorici
+
+## Obiettivo e perimetro
+
+Il progetto applica in parallelo, su $M$ serie temporali **indipendenti e corte** ($n = 128 \dots 8192$), i passi automatici
+della procedura di Box-Jenkins, su ogni serie separatamente:
+
+1. scelta dell'ordine di integrazione $d$;
+2. scelta dell'ordine autoregressivo $p$;
+3. stima dei coefficienti.
+
+Il perimetro è limitato ai modelli **ARIMA($p$, $d$, 0)**, cioè autoregressivi AR($p$) integrati $d$ volte:
+$$
+w_t = \Delta^d x_t, \qquad w_t - \mu = \phi_1 (w_{t-1} - \mu) + \dots + \phi_p (w_{t-p} - \mu) + \varepsilon_t,
+\qquad \varepsilon_t \sim N(0, \sigma^2).
+$$
+Ci sono tre ragioni per limitarsi agli AR:
+
+- per gli AR la stima di Yule-Walker è in forma chiusa, mentre MA e ARMA richiedono un'ottimizzazione non lineare con un numero
+  di iterazioni diverso per ogni serie;
+- tutte le serie seguono lo stesso codice, quindi i thread di un warp non divergono per via di modelli diversi.
+- è possibile avere un confronto esatto con R `(ar(method = "yule-walker"))`.
+
+## Dataset
+
+Per sapere se la procedura ritrova il modello giusto servono serie di cui si conoscono i parametri veri. Il dataset è quindi un
+insieme di serie sintetiche **riproducibili**, usato come ingresso da tutte le versioni dell'analisi (seriale, OpenMP, CUDA, R):
+
+- $M = 10\,000$ serie per ognuna delle 7 lunghezze $n = 128, 256, 512, 1024, 2048, 4096, 8192$;
+- 10 classi $(p, d)$, con $p = 1..5$ e $d \in \{0, 1\}$, bilanciate (elemento _i_ ha classe = _i_ mod 10);
+- i coefficienti $\phi$ si ottengono estraendo le autocorrelazioni parziali in $(-1, 1)$, così il processo è stazionario per
+  costruzione (vedere capitolo 1.3);
+- ogni serie ha un proprio seme (`seed_base + i`), per cui il file è identico bit a bit per qualunque numero di thread.
+
+In questo modo tutte le versioni leggono le stesse serie e si confrontano serie per serie. Per ogni $n$ ci sono due file:
+
+- `ar_M10000_n{n}.bin`: $M \cdot n$ valori double nel layout `[serie][t]` (una riga per serie);
+- `ar_M10000_n{n}.meta`: $M$ record, uno per serie, con i parametri veri $(p, d)$ e $\phi_1, \dots, \phi_5$.
+
+Conoscendo i parametri veri contenuti nei `.meta` si misura quanto spesso la procedura li ritrova correttamente nelle validazioni con R.
+
+## Passo 1: stazionarietà con il test ADF
+
+Una serie è (debolmente) **stazionaria** se media e autocovarianze non dipendono dal tempo. Una serie è **integrata di ordine
+$d$**, $I(d)$, se va differenziata $d$ volte per ottenere una serie stazionaria. Con $d = 1$ la differenza prima è
+$\Delta x_t = x_t - x_{t-1}$.
+
+**Esempio.** Il modello AR(1) $x_t = c + \phi\, x_{t-1} + \varepsilon_t$ è stazionario se $|\phi| < 1$. Se si sottrae $x_{t-1}$
+da entrambi i membri si ottiene
+$$
+\Delta x_t = c + \gamma\, x_{t-1} + \varepsilon_t, \qquad \gamma = \phi - 1 .
+$$
+Con la radice unitaria ($\phi = 1$, cioè un random walk) si ha $\gamma = 0$; con una serie stazionaria si ha $\gamma < 0$.
+
+Il test di Dickey-Fuller stima $\gamma$ con i minimi quadrati su questa regressione e verifica $H_0: \gamma = 0$ (radice unitaria)
+contro $H_1: \gamma < 0$ (stazionarietà), con la statistica $\tau = \hat\gamma / \mathrm{SE}(\hat\gamma)$. Sotto $H_0$ il regressore
+$x_{t-1}$ non è stazionario, quindi $\tau$ **non** segue una $t$ di Student ma la distribuzione di Dickey-Fuller: il valore critico
+al 5% è circa $-2.86$ invece di $-1.65$. Si usa la versione con $k = 0$ ritardi, senza termini $\Delta x_{t-j}$ nella regressione.
+La regola per $\hat d$ è sequenziale:
+
+- $\hat d = 0$ se $\tau_0 < -2.86$ sulla serie;
+- altrimenti $\hat d = 1$ se $\tau_1 < -2.86$ sulla serie differenziata;
+- altrimenti $\hat d \ge 2$, che si segnala a parte (non presente nel dataset).
+
+Due scelte rendono il calcolo adatto al parallelo:
+
+- **Bastano 5 somme.** La regressione con un solo regressore si risolve con $\sum x$, $\sum y$, $\sum x^2$, $\sum xy$, $\sum y^2$
+  (con $x = x_{t-1}$ e $y = \Delta x_t$) e formule chiuse, senza matrici.
+- **Una sola passata.** $\tau_0$ (sulla serie, $N = n - 1$ osservazioni) e $\tau_1$ (sulla serie differenziata, $N = n - 2$) si
+  calcolano nella stessa passata, con 10 somme. La serie differenziata si ricava al volo e non viene mai scritta: sulla GPU la
+  serie si legge una volta sola e tutto il resto sta nei registri.
+
+## Passi 2 e 3: identificazione di $p$ e stima
+
+Una volta resa stazionaria la serie $w = \Delta^{\hat d} x$, resta da capire **quanti valori passati servono per descriverla**, cioè
+l'ordine $p$, e con quali pesi $\phi_1, \dots, \phi_p$. L'informazione sta nella dipendenza fra valori della serie a distanza $k$.
+
+**Autocovarianze.** La dipendenza a distanza $k$ si misura con l'autocovarianza, stimata sulla serie lunga $N = n - \hat d$:
+$$
+\hat\gamma_k = \frac{1}{N} \sum_{t=k}^{N-1} (w_t - \bar w)(w_{t-k} - \bar w), \qquad k = 0, \dots, p_{max} = 10 ,
+$$
+e $\hat\rho_k = \hat\gamma_k / \hat\gamma_0$ è l'autocorrelazione (ACF). L'ACF da sola però non rivela $p$: in un AR(1) $w_t$ dipende
+solo da $w_{t-1}$, ma anche $w_{t-2}$ è correlato con $w_t$, attraverso $w_{t-1}$. L'ACF di un AR quindi decresce piano senza mai
+annullarsi.
+
+**Autocorrelazione parziale (PACF).** Serve la correlazione fra $w_t$ e $w_{t-k}$ **al netto** dei valori intermedi
+$w_{t-1}, \dots, w_{t-k+1}$. In un AR($p$) questa è diversa da zero fino a $k = p$ e nulla oltre: è il segnale che individua l'ordine.
+Per calcolarla si adatta alla serie un AR($k$) per ogni $k$: il coefficiente dell'ultimo ritardo, $\phi_{kk}$, è proprio la PACF al
+lag $k$.
+
+**Equazioni di Yule-Walker.** Per adattare un AR($k$) bastano le autocovarianze. Se si moltiplica il modello per $w_{t-i} - \mu$ e si
+prende il valore atteso, si ottiene un sistema lineare nei coefficienti:
+$$
+\gamma_i = \phi_{k1}\gamma_{i-1} + \dots + \phi_{kk}\gamma_{i-k}, \quad i = 1, \dots, k, \qquad
+\sigma^2_k = \gamma_0 - \sum_{j=1}^{k} \phi_{kj}\gamma_j ,
+$$
+dove $\sigma^2_k$ è la varianza dell'errore che resta con il modello di ordine $k$. Sostituendo le stime $\hat\gamma$ si ottengono i
+coefficienti stimati. La matrice del sistema, $[\gamma_{|i-j|}]$, è di Toeplitz; il divisore $N$ (e non $N-k$) nelle autocovarianze
+la rende definita positiva, quindi il sistema ha sempre soluzione e le PACF stimate hanno modulo minore di 1.
+
+**Durbin-Levinson.** Per scegliere $p$ servono i sistemi di **tutti** gli ordini candidati $k = 1..10$. Invece di risolverli uno
+per uno in $O(k^3)$, la ricorsione di Durbin-Levinson ricava la soluzione di ordine $k$ da quella di ordine $k-1$, in
+$O(p_{max}^2)$ complessivi:
+$$
+\phi_{kk} = \frac{\hat\gamma_k - \sum_{j=1}^{k-1}\phi_{k-1,j}\,\hat\gamma_{k-j}}{\sigma^2_{k-1}}, \qquad
+\phi_{kj} = \phi_{k-1,j} - \phi_{kk}\,\phi_{k-1,k-j}, \qquad
+\sigma^2_k = \sigma^2_{k-1}(1 - \phi_{kk}^2).
+$$
+In una sola ricorsione si ottengono quindi la PACF ($\phi_{kk}$) e la varianza residua ($\sigma^2_k$) di ogni ordine.
+
+**Scelta di $p$.** $\sigma^2_k$ non cresce mai con $k$: un modello più grande si adatta sempre almeno altrettanto bene, quindi
+minimizzarla porterebbe sempre a $k = 10$. I criteri d'informazione aggiungono una penalità per ogni parametro:
+$$
+\mathrm{AIC}(k) = N \log \sigma^2_k + 2k, \qquad \mathrm{BIC}(k) = N \log \sigma^2_k + k \log N,
+$$
+e si sceglie $\hat p = \arg\min_k$. È la versione automatica del passo "guardare dove si annulla la PACF". BIC penalizza di più ed è
+consistente: al crescere di $N$ sceglie il $p$ vero con probabilità che tende a 1.
+
+## Algoritmo seriale
+
+L'algoritmo applica i tre passi a ogni serie. Le righe sono marcate con il tipo di dipendenza, che guida la parallelizzazione:
+
+- **[P]** indipendente fra le serie
+- **[R]** somma sui campioni di una serie (parallelizzabile solo con una riduzione),
+- **[S]** sequenziale
+- **[W]** scrittura condivisa fra le serie.
+
+```
+Algoritmo 1: procedura di Box-Jenkins su M serie
+Input:  M serie x_1 .. x_M di lunghezza n; ordine massimo pmax = 10; valore critico c = -2.86
+Output: per ogni serie d stimato, p stimato (AIC e BIC), coefficienti phi;
+        tabella dei conteggi di (d, p) stimati per classe vera
+
+ 1  azzera la tabella dei conteggi
+ 2  for i = 1 .. M do                                                  [P]
+        // PASSO 1: scelta di d
+ 3      calcola le somme della regressione ADF su x_i e su diff(x_i)   [R] O(n)
+ 4      tau0, tau1 <- statistiche dalle somme                          O(1)
+ 5      if tau0 < c then d <- 0
+ 6      else if tau1 < c then d <- 1
+ 7      else segnala la serie e passa alla successiva                  [W]
+        
+        // PASSO 2: scelta di p
+ 8      w <- x_i differenziata d volte;  N <- n - d
+ 9      media di w                                                     [R] O(N)
+10      for k = 0 .. pmax do  gamma_k <- autocovarianza al lag k       [R] O(N) ciascuna
+11      sigma2_0 <- gamma_0
+12      for k = 1 .. pmax do                                           [S] usa l'ordine k-1
+13          phi_kk <- PACF al lag k dalla ricorsione di Durbin-Levinson
+14          aggiorna phi_k1 .. phi_k,k-1 ;  sigma2_k <- sigma2_{k-1} (1 - phi_kk^2)
+15          AIC_k, BIC_k <- criteri da sigma2_k
+16      p <- argmin_k AIC_k  (e argmin_k BIC_k)
+        
+        // PASSO 3: stima
+17      phi_1 .. phi_p <- Durbin-Levinson fino all'ordine p            [S] O(p^2)
+18      incrementa conteggi[classe vera di i][d][p]                    [W]
+19  end for
+```
+
+| righe | costo per serie | dipendenza | come si parallelizza |
+|---|---|---|---|
+| 2 | — | [P] | un thread (o un warp) per serie; OpenMP sul ciclo delle serie |
+| 3, 9, 10 | $O(n)$ e $O(11 N)$: costo dominante | [R] | in sequenza nel thread; con un warp per serie, riduzione con shuffle |
+| 11-17 | $O(p_{max}^2)$, circa 100 operazioni | [S] | non si divide: un thread per serie |
+| 7, 18 | $O(1)$ | [W] | reduction (OpenMP), atomics (CUDA) |
+
+
+Seriale, OpenMP e kernel CUDA usano le stesse funzioni (`__host__ __device__`, con un template sul tipo double o float). Il seriale, validato contro R, fa da riferimento: ogni versione parallela si confronta serie per serie con lui.
+
+Per l'analisi statistica, il seriale e la versione OpenMP ripetono i passi 2-3 anche con il $d$ vero sulle serie in cui $\hat d$ è
+sbagliato; le versioni CUDA usano solo $\hat d$.
+
+# Generazione serie
+
+Il generatore casuale, formato dei file e test sono descritti in `docs/01_generazione_serie.md`.
+
+Codici di riferimento: 
+
+- `generazione/generazione_serie_temporali_seriale.cpp` 
+- `generazione/generazione_serie_temporali_openmp.cpp`.
+
+In questa sezione si confronta la generazione seriale del dataset con una generazione in parallelo fatta con OpenMP.
+
+## Cosa si parallelizza
+
+Prima di concentrarsi nella parallelizzazione della procedura di Box-Jenkis si ha parallelizzato anche la generazione del dataset.
+Per ogni serie il generatore:
+
+1. estrae le PACF e le trasforma nei coefficienti $\phi$;
+2. simula l'AR($p$) per $n + 500$ campioni, scartando i primi 500 (burn-in);
+3. se $d = 1$ fa la somma cumulata.
+
+Dentro una serie il **calcolo è sequenziale per natura**: $x_t$ dipende dai valori precedenti e il generatore casuale è una catena di
+stati. Si parallelizza quindi il **ciclo esterno sulle $M$ serie**:
+
+```cpp
+#pragma omp parallel for num_threads(T) schedule(static)
+for (int k = 0; k < M; k++)
+    generazione_serie(n, k, seed_base, &dati[(size_t)k * n], &meta[k]);
+```
+
+Questa granularità funziona perché:
+
+- **le serie sono indipendenti.** Ognuna ha il proprio stato casuale (seme `seed_base + k`), il proprio buffer di lavoro e il
+  proprio record di metadati, e scrive in una zona di memoria disgiunta. Non ci sono race né sincronizzazioni;
+- **il risultato non dipende dal numero di thread.** Poiché il seme dipende solo dall'indice della serie, e non dal thread che la
+  calcola, il file è identico bit a bit con qualunque numero di thread e qualunque schedule.
+
+**Metodologia di misurazione.** 
+
+- Si cronometra con `omp_get_wtime` e  non `clock` (sommerebbe il tempo di tutti i thread) solo la generazione in memoria (la scrittura dei file dominerebbe il tempo);
+- Ogni configurazione si ripete 10 volte e la prima ripetizione, a freddo (page fault e cache vuote), viene scartata. 
+- Si provano $T = 1, 2, 4, 6, 8, 12$ thread e le tre politiche di schedule `static`, `dynamic` e `guided`. 
+
+La CPU è un Intel i7-10750H con 6 core fisici e 12 thread logici (SMT).
+
+## Risultati
+
+I tempi e i grafici sono quelli di _`grafici generazione serie.Rmd`_, a cui si rimanda per le tabelle complete.
+
+| n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
+|---|---|---|---|---|---|---|---|
+| tempo medio del seriale (s) | 0.140 | 0.153 | 0.201 | 0.304 | 0.477 | 0.846 | 1.773 |
+
+| thread | 1 | 2 | 4 | 6 | 8 | 12 |
+|-----|---|---|---|---|---|---|
+| speedup (static, intervallo sulle 7 lunghezze) | 0.97-1.13 | 1.8-2.3 | 2.8-4.0 | 3.0-4.0 | 3.8-4.6 | 4.5-5.7 |
+| efficienza (speedup / $T$ ) | 1.0 | 0.9-1.1 | 0.7-1.0 | 0.5-0.7 | 0.5-0.6 | 0.4-0.5 |
+
+```{r gen-speedup, fig.cap="Speedup della generazione OpenMP (schedule static) rispetto al seriale. Tratteggio: speedup ideale; linea verticale: 6 core fisici."}
+knitr::include_graphics("grafici/speedup.png")
+```
+
+Dalla tabella e da Figura 1 e 2 si possono trarre le seguenti considerazioni:
+
+- **Con 1 thread** OpenMP e seriale coincidono entro il rumore: l'overhead del runtime è trascurabile.
+- **Fino a 2 thread** la scalabilità è quasi ideale (efficienza circa 0.9-1.0).
+- **Tra 4 e 6 thread lo speedup si appiattisce**, poi risale con 8 e 12 thread, che usano i thread SMT. Il massimo è circa 5.7 con
+  12 thread, con efficienza intorno a 0.4-0.5.
+
+```{r gen-schedule, fig.cap="Tempo medio per politica di schedule e numero di thread, una faccetta per n. Barre d'errore: una deviazione standard; linea rossa tratteggiata: seriale."}
+knitr::include_graphics("grafici/schedule.png")
+```
+
+Le tre politiche danno tempi simili per ogni $n$ e ogni numero di thread. Il carico per serie è regolare, quindi `static`, che
+assegna le iterazioni una volta sola e non ha costi di gestione, è sufficiente. `dynamic` e `guided` servirebbero con iterazioni di
+costo molto diverso, che qui non ci sono.
+
+## Controllo statistico del dataset
+
+I file prodotti dalla versione seriale e da quella OpenMP (8 thread) sono identici bit a bit su tutti i 14 file (`cmp`). Questo
+conferma che la parallelizzazione non cambia i dati. In R, sulle serie con $n = 1024$:
+
+- le classi sono bilanciate e tutti i polinomi AR hanno radici fuori dal cerchio unitario (serie stazionarie);
+- `ar()` con Yule-Walker non sottostima mai l'ordine e ritrova i coefficienti con errore medio 0.02-0.05, compatibile con
+  $1/\sqrt{n} \approx 0.03$; le classi con $d = 0$ e $d = 1$ (dopo `diff`) si comportano allo stesso modo, quindi l'integrazione è
+  corretta;
+- l'autocorrelazione empirica di una serie AR(3) coincide con quella teorica entro la variabilità campionaria.
+
+I dettagli sono in `grafici generazione serie.Rmd` (sezione 4). Per le prove con $M = 10^5$ i programmi di analisi replicano in
+memoria le serie del file.
+
+# Dal seriale al parallelo
+
+## Perché due moduli
+
+La procedura è una catena (passo 1 → passi 2-3), ma è stata sviluppata e misurata in **due moduli separati**:
+
+| modulo | passi di Box-Jenkins | cosa calcola per ogni serie | profilo di costo |
+|--|----|---|---|
+| A | 1. stazionarietà | test ADF su $x$ e su $\Delta x$ $\to \hat d$ | una passata sulla serie e 10 somme: poco calcolo per ogni dato letto |
+| B | 1 + 2 + 3, procedura completa | ADF, $\hat\gamma_0 .. \hat\gamma_{10}$, Durbin-Levinson, AIC/BIC $\to \hat d, \hat p, \hat\phi$ | 12 passate sulla serie e la ricorsione: molto calcolo per ogni dato letto |
+
+Le ragioni sono tre.
+
+1. **Correttezza verificabile passo per passo.** Ogni passo ha il proprio riferimento in R: `urca::ur.df` per l'ADF, `acf` e `ar`
+   per l'identificazione. Se un risultato è sbagliato si sa in quale passo cercare. Allo stesso modo ogni versione parallela si
+   confronta con il seriale dello stesso modulo.
+2. **Due profili di costo diversi.** Nel seriale l'ADF costa circa 2.7 ns per campione, la procedura completa circa 15-17 ns.
+   - Il modulo A è **limitato dalla memoria**: sulla GPU il tempo va quasi tutto nel leggere e trasferire i dati, quindi ci si è
+     concentrati nel layout, coalescenza, trasposta e memoria pinned.
+   - Il modulo B è **limitato dal calcolo**: il kernel dura più della copia dei dati, dunque ci si è focalizzati nell'organizzazione del
+     lavoro dentro la serie (warp), i conteggi sulla GPU e la sovrapposizione fra copia e calcolo (stream).
+
+   Le stesse scelte hanno effetti diversi sui due profili, ed è utile misurarli separatamente.
+3. **Separare gli errori statistici.** Il modulo B si può eseguire sia con $\hat d$ dell'ADF sia con il $d$ vero, e la differenza
+   misura quanto l'errore del passo 1 si propaga al passo 2.
+
+Il modulo B include il modulo A (la sua prima operazione è il test ADF): è già la procedura completa per serie. Le tecniche messe a
+punto nel modulo A (trasposta sulla GPU, memoria pinned, grid-stride) sono riprese nel modulo B a partire da B3.
+
+## Le versioni
+
+Ogni versione aggiunge **una** tecnica alla precedente, così l'effetto di ognuna si misura da solo. Per ogni versione si
+misurano double e float (sulla GTX 1650 il double ha 1/32 della potenza del float). Ogni versione si valida serie per serie contro
+il seriale.
+
+| versione | cosa introduce | tecnica del corso | domanda a cui risponde |
+|--|----|---|---|
+| A0 | seriale e OpenMP sul ciclo delle serie. | `parallel for`, schedule, reduction sui conteggi. | riferimento CPU |
+| A1 | un thread per serie, layout del file `[serie][t]`. | primo kernel, accessi non coalesced. | quanto costa leggere con passo $n$? |
+| A2 | layout `[t][serie]` (trasposta sull'host). | coalescing .| quanto si guadagna con accessi contigui?. |
+| A3 | trasposta sulla GPU, tile 32×33. | shared memory, `__syncthreads`, bank conflict. | si può evitare la trasposta sulla CPU? |
+| A4 | memoria pinned e grid-stride loop. | memoria page-locked, grid-stride. | quanto costano i trasferimenti? |
+| B0 | seriale e OpenMP della procedura completa. | accumulatori privati per i conteggi. | riferimento CPU |
+| B1 | un thread per serie, `[serie][t]`. | come A1. | |
+| B2 | un thread per serie, `[t][serie]`. | come A2, registri e memoria locale. | |
+| B3 | trasposta sulla GPU, pinned, grid-stride. | come A3 + A4. | conviene ora che il calcolo domina? |
+| B4 | un **warp** per serie, senza trasposta. | warp shuffle (`__shfl_xor_sync`). | dividere una serie fra 32 thread conviene? |
+| B4b | warp per le somme, un thread per serie per la ricorsione. | shared memory, `__syncwarp`. | come evitare il calcolo ridondante della ricorsione? |
+| B5 | conteggi di $\hat d$ e $\hat p$ sulla GPU, 4 varianti. | atomics, warp aggregation, block aggregation. | dove conviene contare? |
+| B6 | serie divise in blocchi, assegnati a 3 stream. | stream, copie asincrone. | si può nascondere la copia dietro il calcolo? |
+| B7 | il ciclo dei blocchi catturato come grafo. | CUDA Graph, eventi. | quanto costa lanciare le operazioni? |
+
+Il filo logico è questo:
+
+- **A1 → A4** risolvono il problema della lettura dei dati: prima il layout (A2), poi la trasposta senza passare dalla CPU (A3),
+  infine i trasferimenti (A4).
+- **B1 → B3** ripetono lo stesso percorso sulla procedura completa, per verificare se le stesse scelte valgono quando il calcolo
+  domina (passi 2-3).
+- **B4 e B4b** lavorano dentro la serie: le somme indicizzate sul tempo $t$ (righe [R] dell'Algoritmo 1) si dividono fra i thread di un warp, mentre la
+  ricorsione (righe [S]) resta a un thread.
+- **B5** sposta sulla GPU l'unica scrittura condivisa (righe [W]).
+- **B6 e B7** lavorano sull'intero flusso host-GPU: sovrapposizione fra copia e calcolo e costo dei lanci.
+
+**B6 è la versione finale.** Esegue già la procedura completa: legge e copia ogni serie una volta sola, e in un unico kernel
+calcola ADF e identificazione e aggiorna i conteggi sulla GPU, con la copia sovrapposta al calcolo. B7 non la sostituisce, perché il
+grafo non riduce il tempo totale con questi blocchi.
+
+Le sezioni seguenti descrivono ogni versione: cosa cambia rispetto alla precedente, perché, e il risultato principale. Tutte le
+misure, le tabelle e i grafici completi sono nei report `prestazioni-modulo-A.Rmd` e `prestazioni-modulo-B.Rmd`.
+
+## Modulo A: Stazionarietà
+
+### Versione A0: seriale e OpenMP
+
+Il seriale applica il test ADF a ogni serie in un ciclo e accumula in una tabella `conteggi[p][d][d stimato]` quante volte il test
+ritrova il $d$ vero. La versione OpenMP parallelizza il **ciclo sulle serie**, come nella generazione: ogni iterazione legge una
+serie diversa e calcola $\tau_0$, $\tau_1$ e $\hat d$ in variabili locali, quindi non ci sono dipendenze fra iterazioni.
+
+A differenza della generazione, però, qui c'è una **scrittura condivisa**: la tabella dei conteggi e il
+contatore delle serie con $\tau$ non definito (righe 18 e 7 dell'Algoritmo 1). Se più thread incrementano la stessa cella senza protezione si ha una race condition:
+l'incremento è una lettura seguita da una scrittura, e due thread possono leggere lo stesso valore e perdere un conteggio. Per evitarla si usa la
+clausola `reduction`:
+
+```cpp
+#pragma omp parallel for schedule(runtime) num_threads(T) \
+        reduction(+:conteggi[:NP * ND * NDHAT], non_definite)
+for (int i = 0; i < m; i++) {
+    AdfOut r = adf_tau(&dati[(size_t)i * n], n);
+    int dh = scelta_d(r, CRIT);
+    if (dh < 0) non_definite++;
+    else conteggi[IDX(meta[i].p, meta[i].d, dh)]++;
+}
+```
+
+- **`reduction(+: ...)`** dà a ogni thread una copia privata, inizializzata a 0, della tabella e del contatore. Ogni thread incrementa
+  solo la propria copia, senza sincronizzazione, e alla fine del ciclo OpenMP somma le copie nella variabile originale.
+  Rispetto a una sezione `critical` o a un `atomic` a ogni incremento, la sincronizzazione avviene una volta per thread e non una
+  volta per serie.
+- **`conteggi[:NP * ND * NDHAT]`** è una *sezione di array*: `conteggi` è un puntatore a memoria allocata con `malloc`, quindi il
+  compilatore non ne conosce la dimensione, e va indicato quanti elementi ridurre (60 celle: $p = 0..5$, $d = 0..1$, $\hat d = 0..2$).
+- **`schedule(runtime)`** legge la politica impostata prima del ciclo con `omp_set_schedule`. Così un solo eseguibile misura
+  `static`, `dynamic` e `guided` per $T = 1, 2, 4, 6, 8, 12$, senza ricompilare.
+
+Le tabelle e i $\tau$ prodotti dalla versione OpenMP sono identici byte per byte a quelli del seriale (`cmp`), e con un thread OpenMP
+costa quanto il seriale.
+
+**Scelta del riferimento CPU**
+
+Le versioni CUDA si confrontano con una sola configurazione OpenMP, scelta guardando lo speedup sulle 7 lunghezze (mediana di due lanci da 9 ripetizioni), qui di seguito riportate solo le migliori:
+
+| configurazione | speedup mediano | speedup minimo |
+|---|---|---|
+| `guided`, $T = 6$ | 4.27 | 3.14 |
+| `static`, $T = 8$ | 3.99 | 3.87 |
+| `guided`, $T = 8$ | 4.66 | 4.32 |
+| `dynamic`, $T = 8$ | 4.90 | 3.95 |
+
+- `guided` con $T = 8$ è la configurazione più **regolare** al variare di $n$: ha il minimo più alto e la seconda mediana.
+  `dynamic` ha una mediana un po' più alta ma un minimo più basso.
+- Con $T = 12$ le mediane sono simili o più alte, ma con serie corte i tempi sono instabili (minimi fino a 1.3): con tutti i thread
+  logici occupati basta un altro processo per rallentarne uno.
+- Qui, a differenza della generazione, `static` è quasi sempre più lento fra 4 e 6 thread per $n \ge 512$. 
+
+Per A1 e A2 con $M = 10^4$ si usa quindi come tempo CPU di riferimento la mediana di OpenMP `guided` con $T = 8$, per ogni $n$
+(oltre al seriale).
+
+**Il riferimento cambia con le misure successive.** La scelta dipende dai tempi disponibili, e si è aggiornata due volte:
+
+- con $M \ge 10^5$ (versione A2, sotto) i tempi di $T = 12$ diventano stabili e `guided` con $T = 12$ risulta il migliore (speedup
+  mediano circa 5, minimo sopra 4.4): l'instabilità vista con $M = 10^4$ viene dai tempi troppo brevi delle serie corte;
+- da A3 in poi il riferimento è, per ogni $n$, **il migliore dei tre schedule con $T = 12$**. Alcune configurazioni hanno tutte le
+  ripetizioni 2-4 volte più lente delle vicine (per esempio `guided`, $T = 12$, $n = 256$: 4.3 ms contro 1.1 di `static` e `dynamic`);
+  il minimo sui tre schedule toglie questi salti ed è il confronto più severo per la GPU.
+Grafici di speedup, efficienza e schedule sono in `prestazioni-modulo-A.Rmd` (sezioni 1-2).
+
+### Versione A1: un thread per serie, layout del file `[serie][t]`
+
+A1 è il primo kernel CUDA, e la traduzione più diretta del ciclo parallelo di A0: **un thread per serie** al posto di
+un'iterazione per serie.
+
+**Il modello di esecuzione.** La CPU (host) e la GPU (device) hanno memorie separate. Il programma host alloca la memoria sulla GPU,
+copia i dati, lancia il kernel e copia indietro i risultati. Il kernel è eseguito da una *griglia* di *blocchi* di thread; i thread
+di un blocco sono eseguiti a gruppi di 32 (*warp*) che eseguono la stessa istruzione insieme. Ogni thread ricava dal proprio indice
+la serie da elaborare:
+
+```cpp
+__global__ void mio_kernel(const real *dati, int m, int n, real *tau0, real *tau1) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;   // indice globale del thread = indice della serie
+    if (tid < m) {                                     // l'ultimo blocco ha thread in più
+        AdfOut r = adf_tau(&dati[(size_t)tid * n], n); // adf_tau è la stessa del seriale
+        tau0[tid] = r.tau0;
+        tau1[tid] = r.tau1;
+    }
+}
+```
+
+Il flusso di una ripetizione è:
+
+1. `cudaMemcpy` dei dati dall'host alla GPU ($M \cdot n$ double, fino a 655 MB a $n = 8192$);
+2. lancio del kernel con blocchi da 256 thread, quindi $\lceil M / 256 \rceil = 40$ blocchi per $M = 10^4$;
+3. `cudaMemcpy` di $\tau_0$ e $\tau_1$ dalla GPU all'host (160 KB);
+4. $\hat d$ e conteggi sull'host, come nel seriale.
+
+Le scelte di questa prima versione:
+
+- **La stessa funzione del seriale.** `adf_tau` è marcata `__host__ __device__`: la GPU esegue lo stesso codice, e ogni differenza nei
+  risultati è dovuta all'aritmetica, non all'algoritmo.
+- **La GPU calcola solo i $\tau$.** $\hat d$ e i conteggi restano sull'host, così il kernel non ha scritture condivise e la sola
+  differenza rispetto ad A0 è dove si fa il calcolo.
+- **Il layout del file, `[serie][t]`.** Si usano i dati così come sono letti dal file, senza trasformazioni. Allo stesso passo $t$ i 32 thread di un warp leggono indirizzi distanti $n \cdot 8$ byte, quindi ogni thread
+  esegue un accesso **non coalesced**.
+
+**Risultati** ($M = 10^4$, double, mediane di 9 ripetizioni).
+
+```{r a1-kernel-trasferimenti, fig.cap="A1: tempo del kernel e dei trasferimenti (totale meno kernel) per ogni n."}
+knitr::include_graphics("grafici/a1_kernel_trasferimenti.png")
+```
+
+| n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
+|----|---|---|---|---|---|---|---|
+| kernel (ms) | 0.68 | 1.28 | 2.43 | 4.80 | 7.48 | 25.51 | 51.75 |
+| totale (ms) | 2.07 | 4.01 | 7.34 | 18.07 | 30.69 | 72.46 | 130.98 |
+| quota dei trasferimenti | 67% | 68% | 67% | 73% | 76% | 65% | 60% |
+| kernel / seriale | 4.98 | 5.43 | 5.91 | 6.11 | 7.25 | 4.17 | 4.16 |
+| totale / OpenMP `guided` $T = 8$ | 0.36 | 0.40 | 0.41 | 0.34 | 0.38 | 0.31 | 0.38 |
+
+- **Il trasferimento domina.** La copia dei dati verso la GPU pesa il 60-76% del totale. Contando le copie A1 è 1.5-2 volte più
+  veloce del seriale ma **2.5-3 volte più lento di OpenMP**. Il test ADF fa poco calcolo per ogni dato letto (10 somme), quindi
+  spostare i dati costa più che elaborarli.
+- **Il solo kernel è vicino a OpenMP**: 1.1-1.6 volte più veloce fino a $n = 2048$, leggermente più lento a 4096 e 8192.
+- **La GPU è poco occupata.** 10 000 thread sono meno dei 14 336 che i 14 SM possono tenere attivi insieme, quindi c'è poco lavoro
+  con cui nascondere l'attesa della memoria.
+
+Le due versioni successive affrontano i due problemi in ordine: A2 il modo di leggere i dati, A4 il costo dei trasferimenti.
+
+### Versione A2: layout `[t][serie]` (trasposta sull'host)
+
+A2 cambia **solo il layout dei dati**. Prima della copia l'host traspone la matrice da `[serie][t]` a `[t][serie]`, e il thread $i$
+legge la sua serie con passo $M$ invece che consecutiva:
+
+```cpp
+AdfOut r = adf_tau_trasp(&dati[tid], n, m);   // legge x[t * m]: valore t della serie tid
+```
+
+Kernel, configurazione di lancio, flusso, misura dei tempi e validazione sono quelli di A1. La trasposta sull'host è fuori dagli
+eventi CUDA e il suo tempo si salva a parte: viene sommato nel confronto con A3.
+
+**Perché.** Allo stesso passo $t$ i 32 thread di un warp leggono ora 32 double consecutivi, cioè 256 byte contigui: la richiesta è
+**coalesced** e si serve con poche transazioni di memoria, invece delle 32 linee di cache diverse di A1.
+
+**Risultati in double** ($M = 10^4$, solo kernel, mediane di 9 ripetizioni).
+
+| n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
+|----|---|---|---|---|---|---|---|
+| kernel A1 (ms) | 0.68 | 1.28 | 2.43 | 4.80 | 7.48 | 25.51 | 51.75 |
+| kernel A2 (ms) | 0.68 | 1.26 | 2.50 | 4.79 | 7.42 | 14.75 | 29.63 |
+| A1 / A2 | 1.00 | 1.01 | 0.97 | 1.00 | 1.01 | 1.73 | 1.75 |
+| banda del kernel A2 (GB/s) | 15.0 | 16.2 | 16.4 | 17.1 | 22.1 | 22.2 | 22.1 |
+
+- **Fino a $n = 2048$ la coalescenza non cambia nulla.** Come in A1 Anche A2 legge a 15-22 GB/s, meno del 12% del picco di 192 GB/s dunque il kernel non è limitato dalla memoria. La banda effettiva viene misurata come $M*n*sizeof(dato) / t_{kernel}$ ed è una stima approssimata, non è il traffico reale verso la DRAM (gli accessi non coalesced fanno trasferire settori da 32 byte di cui se ne usano 8).
+- **A $n = 4096$ e $8192$ A2 è 1.75 volte più veloce**: il salto per campione visto in A1 sparisce.
+- **Il totale non cambia.** La copia dei dati pesa ancora il 68-79% del tempo, e con le copie A2 resta 2-3 volte più lento di OpenMP.
+
+In A2 gli accessi coalesced non hanno ridotto il tempo del kernel fino a $n = 2048$, quindi il limite non è la lettura dei dati. L'altro candidato è il calcolo: la GTX 1650 esegue le operazioni in double 32 volte più lentamente di quelle in float, e il kernel ADF fa circa 20 operazioni per ogni campione letto (ciclo di `adf_tau` in `comuni/adf.h`). Per verificarlo si è compilato lo stesso codice in float in modo tale che se il kernel accelera molto, il limite risulta essere il double.
+
+**La prova in float.** A1 e A2 si compilano anche in float (`-DUSE_FLOAT`): dati, somme e regressione sono tutti in float, mentre
+il riferimento per la validazione resta il seriale in double.
+
+| M | n | kernel A1 double / float (ms) | kernel A2 double / float (ms) | A1 float / A2 float |
+|---|---|---|---|---|
+| $10^4$ | 128 | 0.68 / 0.47 | 0.68 / 0.08 | 5.7 |
+| $10^4$ | 8192 | 51.7 / 43.2 | 29.6 / 3.36 | 12.8 |
+| $10^5$ | 1024 | 63.8 / 99.4 | 34.6 / 3.29 | 30.2 |
+| $2 \cdot 10^5$ | 1024 | 196 / 202 | 69.1 / 6.54 | 30.9 |
+
+- **A2 in float è circa 10 volte più veloce che in double**: conferma che in double il kernel era limitato dal calcolo.
+- **A1 in float non migliora**, e a volte peggiora: tolto il limite del double resta bloccato sugli accessi non coalesced. Con
+  $M \ge 10^5$ **A2 float è circa 30 volte più veloce di A1 float**: è l'effetto pieno della coalescenza, che in double era nascosto.
+- **Con le copie** A2 float è 3.2-5.7 volte più veloce del seriale (i byte da copiare si dimezzano), circa alla pari con OpenMP
+  `guided` $T = 12$. Il limite resta la copia.
+- **Precisione.** Rispetto al seriale in double l'errore relativo mediano su $\tau$ va da $4 \cdot 10^{-7}$ ($n = 128$) a
+  $3 \cdot 10^{-6}$ ($n = 8192$), e cresce con $n$ per la cancellazione nelle somme delle serie integrate. Cambia una sola decisione su
+  $\hat d$ su 70 000 serie.
+
+**Numero di serie $M$ come parametro.** Durante le misure di A2, per verificare se 10 000 thread bastano a riempire la GPU, i
+programmi del modulo A hanno ricevuto $M$ come argomento (predefinito $10\,000$); il codice delle versioni precedenti (seriale,
+OpenMP, A1) è stato aggiornato allo stesso modo, per confrontare tutte le versioni allo stesso $M$:
+
+- se $M$ supera le 10 000 serie del file, le serie vengono **replicate in memoria** (la serie $k$ è la serie $k \bmod 10\,000$). Sono
+  copie vere, a indirizzi diversi: con indici ripetuti sulle stesse serie, per $n$ piccolo il file starebbe tutto in cache e si
+  misurerebbe la cache invece della memoria. Con $M$ multiplo di $10^4$ la tabella dei conteggi è esattamente $M / 10^4$ volte
+  quella con $M = 10^4$, un controllo di correttezza in più;
+- **le lunghezze con più di 2 GiB di dati vengono saltate**, con un messaggio: WSL ha circa 7 GB di RAM, la GPU 4 GB, e A2 tiene
+  sull'host due copie dei dati (originale e trasposta). Con $M = 10^5$ si elaborano $n \le 2048$ in double e $n \le 4096$ in float.
+
+Con $M \ge 10^5$ il kernel A2 in double costa 0.34-0.36 ns per campione per ogni $n$ (speedup 7.3-7.8 sul seriale): con $M = 10^4$ la
+GPU non era piena, ed è questo che spiega il calo del costo per campione fra $n = 1024$ e $2048$ visto sia in A1 sia in A2.
+
+Tabelle complete e grafici in `prestazioni-modulo-A.Rmd` (sezioni 3-5).
+
+### Versione A3: trasposta sulla GPU
+
+A2 mostra che il layout `[t][serie]` serve, ma la trasposta è fatta dall'host e lasciata fuori dal tempo. Contandola, il
+quadro cambia: il ciclo sull'host scrive a passo $M$, cioè in $n$ pagine di memoria diverse per ogni serie letta, e costa da 1.8 ms
+($n = 128$) a 769 ms ($n = 8192$) in double, molto più del kernel stesso. A3 copia quindi sulla GPU i dati **nel layout del file** e
+li traspone lì, con un kernel dedicato; il kernel ADF è poi quello di A2.
+
+**Il kernel di trasposta** è quello delle slide del corso (`transposeCoalesced` con padding), generalizzato a una matrice
+rettangolare $M \times n$ con $M$ non multiplo di 32. Per la gestione dei **Bordi.** le tile parziali (ultime righe e colonne) sono gestite con controlli sugli indici sia in lettura sia in scrittura. Come prova la versione è stata verificata anche con $M = 10\,007$.
+
+Ogni ripetizione misura tre tempi: trasposta, kernel ADF e totale (copie comprese). La validazione è la stessa di A1 e A2, con la
+tabella di $\hat d$ identica al seriale in double.
+
+**Confronto a parità di partenza.** Da qui tutte le versioni partono dai dati sull'host nel layout del file: A1 così com'è, A2 con
+la trasposta sull'host sommata, A3 con la trasposta sulla GPU. Il riferimento CPU è OpenMP con $T = 12$, il migliore dei tre schedule
+per ogni $n$.
+
+```{r a3-confronto, fig.cap="Tempo totale (copie incluse) di A1, A2 con trasposta sull'host e A3, in double e in float, contro OpenMP T = 12 (miglior schedule). M = 10 000."}
+knitr::include_graphics("grafici/a3_confronto_onesto.png")
+```
+
+| n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
+|----|---|---|---|---|---|---|---|
+| trasposta sulla GPU, double (ms) | 0.15 | 0.28 | 0.57 | 1.21 | 2.38 | 4.86 | 9.46 |
+| trasposta sull'host, double (ms) | 1.8 | 4.4 | 10.4 | 22.2 | 163 | 365 | 769 |
+| A3 double / OpenMP | 0.24 | 0.26 | 0.27 | 0.28 | 0.33 | 0.27 | 0.33 |
+| A3 float / OpenMP | 0.60 | 0.59 | 0.73 | 0.78 | 0.75 | 0.59 | 0.75 |
+
+- **La trasposta sulla GPU va a 135-145 GB/s in double, il 70-75% del picco della memoria**, ed è 11-105 volte più veloce di quella
+  sull'host. Pesa il 7-12% del totale di A3, mentre con la trasposta sull'host A2 in double diventava 7-25 volte più lento di OpenMP.
+- **In double A3 vale quanto A1** sul totale: il kernel è limitato dal calcolo in double, quindi la coalescenza conta poco, e il
+  totale è dominato dalla copia dei dati.
+- **In float A3 è 1.3-2 volte più veloce di A1**, ma resta sotto OpenMP (0.6-0.8): la copia dalla memoria host ordinaria è ora circa
+  l'80% del tempo, e diventa il limite da affrontare.
+
+### Versione A4: memoria pinned e grid-stride loop
+
+A4 tiene i kernel di A3 e cambia due cose.
+
+**Memoria pinned.**  Allocando i dati con `cudaHostAlloc` la memoria è *pinned* (page-locked): la GPU la legge direttamente con il DMA e il passaggio intermedio sparisce. La copia host → GPU si misura ora a parte, per ricavare la banda e il rapporto fra calcolo e copia.
+
+**Grid-stride loop** in entrambi i kernel. La griglia ha una dimensione fissa, scelta sulla GPU (numero di SM per i blocchi che
+ognuno tiene attivi, con `cudaOccupancyMaxActiveBlocksPerMultiprocessor`), e ogni thread elabora più serie, saltando avanti di
+tutti i thread della griglia. Il kernel diventa così indipendente da $M$ e la stessa griglia va bene per blocchi di serie di qualsiasi dimensione: è la base del modulo B. 
+
+Ora nel fare la trasposta ogni blocco elabora più tile, e la stessa tile in shared memory si riusa a ogni giro. Serve quindi una
+**seconda `__syncthreads()`** alla fine del corpo del ciclo perchè un warp che ha finito può cominciare a scrivere nella tile i dati
+del giro successivo mentre un altro warp sta ancora leggendo quelli del giro precedente. Si può osservare questo problema con 
+`compute-sanitizer --tool racecheck`, con una griglia forzata a 2 × 2 perché ogni blocco faccia molti giri, trova 88 errori senza la
+seconda barriera e 0 con la barriera.
+
+```{r a4-parti, fig.cap="Tempo per campione di A3 (memoria paginabile) e A4 (pinned), diviso in copie, trasposta e kernel ADF, in double e in float. Linea nera: OpenMP T = 12 (miglior schedule). M = 10 000."}
+knitr::include_graphics("grafici/a4_parti_tempo.png")
+```
+
+|  | double | float |
+|---|---|---|
+| banda della copia host → GPU: A3 paginabile / A4 pinned (GB/s) | 6.5-8.5 / 10.8-12.3 | 5.9-8.5 / 10.2-12.2 |
+| totale A3 / totale A4 | 1.13-1.51 | 1.14-1.74 |
+| A4 / OpenMP $T = 12$ | 0.27-0.41 | 0.69-0.96 per $n \le 1024$, 1.00-1.02 per $n \ge 2048$ |
+| (trasposta + kernel) / copia host → GPU | 0.66-0.88 | 0.25-0.37 |
+
+- **La copia pinned è più veloce del 25-50%**, e il totale di A4 è 1.1-1.7 volte più veloce di A3. Trasposta e kernel hanno gli
+  stessi tempi di A3: il grid-stride e la seconda barriera non costano.
+- **In float A4 è la prima versione GPU alla pari con OpenMP** sull'intero programma, per $n \ge 2048$. In double resta a 0.3-0.4,
+  perché il solo calcolo in double vale già quanto OpenMP.
+- **Il calcolo dura meno della copia** (rapporto 0.66-0.88 in double, 0.25-0.37 in float). Per il solo test ADF l'uso degli stream che servono a sovrapporre copia e calcolo non hanno senso perchè il calcolo dura meno dela copia.
+
+### Validazione R modulo A
+
+- $\tau_0$ e $\tau_1$ coincidono con R (`lm` e `urca::ur.df`) su 20 serie per ognuna delle 7 lunghezze: errore relativo massimo
+  $1.2 \cdot 10^{-13}$, nessuna decisione su $d$ diversa. Si confrontano con `adf_tau` in double sulla CPU.
+- Il valore critico $-2.86$ è stato verificato con un Monte Carlo su $10^4$ random walk per ogni $n$: il quantile al 5% sta fra
+  $-2.84$ e $-2.90$, entro 1.8 errori standard dai valori tabulati di MacKinnon.
+- Sul dataset, con $d = 0$ il test non sbaglia mai. Con $d = 1$ ritrova $d$ nel 67-81% dei casi, peggio al crescere di $p$, e
+  **non migliora con $n$**. È il limite noto di $k = 0$: gli incrementi di queste serie sono AR e non rumore bianco, e il test perde
+  la dimensione nominale. Una simulazione in R lo conferma: con incrementi AR(1) a $\phi = -0.6$ il test rifiuta $H_0$ vera nel 53%
+  dei casi, mentre con $k = 1$ torna al 5%.
+
+Dettagli in `confronto-adf-seriale.Rmd`.
+
+## Modulo B: Identificazione e stima di P
+
+### B0 seriale e OpenMP della procedura completa
+
+**Il seriale.** 
+
+Il ciclo sulle serie di A0 si allunga con i passi 2 e 3 (righe [R] e [S] dell'Algoritmo 1): per ogni serie si
+calcolano $\tau_0$, $\tau_1$ e $\hat d$, poi la funzione `identifica` calcola sulla serie differenziata $\hat d$ volte le
+autocovarianze $\hat\gamma_0 .. \hat\gamma_{10}$, la ricorsione di Durbin-Levinson, AIC e BIC per $k = 0..10$ e i coefficienti
+dell'ordine scelto. Infine `registra` confronta $\hat p$ e $\hat\phi$ con i valori veri del file `.meta` e aggiorna gli
+accumulatori: la distribuzione di $\hat p$ per classe, il numero di serie con $\hat p = p$, la somma degli errori su $\phi$ e i contatori
+delle serie escluse.
+
+Quando $\hat d \ne d$ (circa il 13% delle serie) il seriale ripete i passi 2 e 3 con il $d$ vero, per misurare quanto l'errore
+del passo 1 si propaga al passo 2. Questa ripetizione è presente solo nelle versioni CPU mentre le versioni CUDA usano solo $\hat d$, quindi il
+confronto con la GPU è leggermente favorevole a quest'ultima (al più circa il 13% di lavoro in meno).
+
+Il costo aumenta a 15-20 ns per campione, contro 2.7 del solo ADF. Questo perchè le autocovarianze rileggono la serie 12 volte (media + 11 ritardi), e con $d = 1$ ogni valore della serie differenziata costa due letture.
+
+**La versione OpenMP.** 
+
+Anche in questo caso si parallelizza il ciclo sulle serie: ogni iterazione legge una serie diversa e lavora su variabili
+locali, quindi non ci sono dipendenze. Cambia la scrittura condivisa (righe [W]). Non è più la tabella `conteggi` di 60 interi, ma la struct
+`Accumulatori` (circa 13 KB), riempita da `registra(acc, ...)` attraverso un puntatore. I thread che registrano serie della stessa
+classe incrementano gli stessi campi dunque si è inserita una protezione agli incrementi per non perderli.
+
+In questo caso **non basta una `reduction`** (come per il passo 1) per i seguenti motivi:
+
+- `reduction(+: acc->conteggi[:N], ...)` **non compila**: la clausola non accetta campi raggiunti attraverso un puntatore (`->`).
+- Anche se compilasse, `registra(acc, ...)` scriverebbe nella struct **condivisa** puntata da `acc` (l'accumulatore globale), non nelle copie private create dalla reduction, e la race condition resterebbe.
+
+Per ovviare a questo problema si simula la `reduction`, ogni thread ha i suoi accumulatori privati e li somma alla fine in quelli condivisi.
+
+```cpp
+#pragma omp parallel num_threads(T)
+{
+    Accumulatori loc;                       // dichiarato nella regione parallela: privato di ogni thread
+    memset(&loc, 0, sizeof loc);
+
+    #pragma omp for schedule(runtime) nowait
+    for (int i = 0; i < m; i++) {
+        ...                                 // ADF, identifica: come nel seriale
+        registra(&loc, &id, ...);           // ogni thread scrive solo nella propria copia
+    }
+
+    #pragma omp critical
+    somma_contatori(acc, &loc);             // un thread alla volta, una volta per thread
+}                                           // barriera implicita: acc è completo
+```
+
+- La regione `parallel` crea i thread e dà a ognuno la sua `loc`; il `for` interno divide le serie con lo schedule scelto a runtime, come in A0.
+- **`critical`** fa eseguire la somma finale a un thread alla volta. Avviene $T$ volte per ripetizione e non una volta per serie rendendo il
+  costo trascurabile.
+- **`nowait`** toglie la barriera alla fine del `for`: un thread che ha finito le sue serie passa subito alla somma.
+
+Una soluzione alternativa consisterebbe nell'uso delle `atomic` su ogni incremento, ma costerebbe circa 8 operazioni atomiche per serie invece di $T$ somme, e andrebbe scritto dentro `registra()`, che è condivisa con il seriale.
+
+**Correttezza.** Le tabelle di $\hat p$, degli errori su $\phi$ e le righe per R sono identiche al seriale (`cmp`). I conteggi sono
+interi, quindi l'ordine delle somme non conta. La somma degli errori su $\phi$ è un double sommato in un ordine diverso, che con le 6 cifre scritte nel
+CSV non ha dato differenze. La correttezza statistica del seriale rispetto a R è riassunta nella sezione "Validazione R modulo B".
+
+**Risultati** ($M = 10^4$, mediane di 9 ripetizioni). Il seriale costa da 25 ms ($n = 128$) a 1.24 s ($n = 8192$).
+
+| configurazione | speedup mediano sulle $n$ | speedup minimo sulle $n$ |
+|---|---|---|
+| `dynamic`, $T = 12$ | 5.40 | 3.83 |
+| `guided`, $T = 12$ | 5.25 | 3.80 |
+| `dynamic`, $T = 8$ | 5.11 | 4.52 |
+| `guided`, $T = 8$ | 4.82 | 4.73 |
+
+Riferimento CPU per le versioni CUDA: **`guided` con $T = 12$**, come nel modulo A con $M$ grande.
+
+### B1 e B2: un thread per serie
+
+B1 e B2 ripetono A1 e A2 sulla procedura completa: **un thread per serie**, 256 thread per blocco. Il thread esegue `adf_tau`,
+`scelta_d` e `identifica`, le stesse funzioni del seriale (`__host__ __device__`), e scrive $\hat d$ e la struct dei risultati
+(circa 360 byte in double); `registra` resta sull'host.
+
+Punti principali:
+
+- **Una sola sorgente per i due layout.** Invece di scrivere una seconda versione delle autocovarianze per il layout trasposto, le
+  funzioni hanno un parametro `passo`: il valore al tempo $t$ è `x[passo * t]`. Il seriale e B1 (`[serie][t]`) usano `passo = 1`, B2
+  (`[t][serie]`, trasposta sull'host come in A2) usa `passo = M` con `x = &dati[tid]`.
+- **Solo $\hat d$.** La GPU esegue la procedura reale, con il solo $\hat d$: (la ripetizione con il $d$ vero serve solo a valutare l'errore del passo 1, già fatta dalla CPU). Se si calcolasse il $d$ vero sulla GPU costerebbe anche molto. I 32 thread di un warp eseguono la stessa istruzione insieme: se nel warp anche una sola serie ha $\hat d \ne d$, il suo thread rifà i passi 2 e 3 mentre gli altri 31 restano fermi ad aspettarlo causando *divergenza* (il risultato non cambia: la divergenza costa solo tempo, perché il warp occupa lo SM finché il suo thread più lento non ha finito). Dato che le serie con $\hat d \ne d$ sono il 13%, un warp di 32 serie non ne contiene nessuna solo con probabilità $0.87^{32} \approx 1\%$. 
+- **Registri e memoria locale.** Le variabili di un thread stanno nei *registri* che ogni SM divide fra i thread attivi (65 536 registri per SM).   Il kernel usa 121 registri per thread in double e 67 in float (`-Xptxas -v`),senza *spill* (variabili spostate in memoria perché i registri non bastano). Gli array piccoli di Durbin-Levinson ($\hat\gamma$, PACF, $\phi$, $\sigma^2$) invece non stanno nei registri: sono fisicamente nella memoria globale, servita dalle cache L1 e L2.
+- **Stima (passo 3).** Per lo stesso motivo i coefficienti dell'ordine scelto si ottengono **ripetendo la ricorsione fino a
+  $\hat p$**, a un costo trascurabile ($O(\hat p^2)$ operazioni rispetto le $O(12\,n)$ delle autocovarianze). Conservare tutti i $\phi_{kj}$
+  della ricorsione in una matrice $11 \times 11$ vorrebbe dire 121 valori in più per thread, in registri o in memoria locale. Questa
+  scelta è stata fatta già nel seriale.
+
+```{r b-confronto, fig.cap="B1 e B2 in double e in float contro il seriale e OpenMP guided T = 12: solo kernel e totale con i trasferimenti (scale logaritmiche). M = 10 000."}
+knitr::include_graphics("grafici/b_confronto_versioni.png")
+```
+
+| n | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
+|----|---|---|---|---|---|---|---|
+| kernel B1 double (ms) | 3.60 | 6.89 | 11.53 | 21.19 | 43.51 | 116.72 | 236.55 |
+| kernel B2 double (ms) | 3.30 | 6.19 | 12.04 | 18.56 | 47.19 | 72.81 | 145.32 |
+| kernel B2 float (ms) | 0.60 | 1.10 | 2.20 | 4.46 | 9.25 | 19.94 | 37.27 |
+| totale B2 double / OpenMP | 1.24 | 1.20 | 0.95 | 0.99 | 0.88 | 0.95 | 1.04 |
+| totale B2 float / OpenMP | 4.03 | 4.52 | 3.23 | 3.17 | 2.75 | 2.36 | 2.90 |
+
+(Sopra 1 la GPU è più veloce. Il totale comprende le copie ma non la trasposta sull'host.)
+
+Il kernel di B2 in double costa 1.8-2.6 ns per campione, contro 0.36-0.53 del kernel ADF
+di A2. La copia invece costa uguale, perché i dati sono gli stessi. **Il limite ora è il calcolo, non i trasferimenti.**:
+
+- in A2 la copia era il 68-79% del tempo totale, in B2 double è il 31-42%;
+- in A2 il totale in double era 2-3 volte più lento di OpenMP, B2 double è **alla pari con OpenMP** (0.88-1.24), con gli stessi dati
+  e la stessa GPU;
+- il kernel di B2 double è 6.9-9 volte più veloce del seriale, quello di B2 float 32-42 volte.
+
+Con più calcolo per ogni dato letto la GPU ha più lavoro con cui ripagare la copia. Da questi risultati nel modulo B si descrivono le tecniche che riguardano il calcolo (warp, conteggi sulla GPU) e la sovrapposizione fra copia e calcolo, che nel modulo A non serve.
+
+**Double e float.** Il quadro è quello del modulo A, più marcato.
+
+**La trasposta sull'host.** Come in A2 la trasposta è fuori dal tempo, e costa più di tutto il resto. Contandola, B2 float batte OpenMP solo fino a $n = 1024$ ed è circa 3 volte più lento per $n \ge 2048$. Il passo successivo, B3, riprende quindi la trasposta sulla GPU di A3 e la memoria
+pinned di A4.
+
+Tabelle complete (anche speedup sul seriale e ns per campione) in `prestazioni-modulo-B.Rmd`, sezioni 1-5.
+
+
+### B3 trasposta sulla GPU, pinned, grid-stride
+
+B3 applica in un solo passo le tecniche di A3 e A4: i dati si copiano nel layout del file da **memoria pinned**, la GPU li traspone
+con lo stesso kernel a tile di A4, poi il kernel di B2, ora con **grid-stride**, calcola l'identificazione. Anche $\hat d$ e i
+risultati tornano in memoria pinned. Kernel, risultati e validazione sono quelli di B2.
+
+```{r b3-parti, fig.cap="Tempo per campione di B2 (trasposta sull'host) e B3 (trasposta sulla GPU, memoria pinned), diviso in trasposta, copie e kernel, in double e in float. Linea nera: OpenMP guided T = 12. M = 10 000."}
+knitr::include_graphics("grafici/b3_parti_tempo.png")
+```
+
+- **La trasposta sparisce dal tempo.** Sulla GPU costa da 0.09 a 9.7 ms, da 12 a 100 volte meno di quella sull'host, e la copia pinned
+  va a 11-12.5 GB/s contro 5-8.5 della memoria paginabile. Partendo dai dati del file, B3 è 1.8-4.5 volte più veloce di B2 in double.
+- **B3 è la prima versione in double più veloce di OpenMP** sull'intero programma: 1.0-1.6 volte `guided` con $T = 12$ (B2 con la
+  trasposta sull'host: 0.23-0.90). In float è 3.0-5.1 volte più veloce.
+- **Il calcolo dura più della copia.** Il rapporto (trasposta + kernel) / copia H→D è 2.7-3.2 in double e 1.3-1.6 in float, contro
+  0.66-0.88 e 0.25-0.37 di A4. Le copie restano il 26-32% del totale in double e il 39-54% in float: è il tempo che gli stream di B6
+  possono nascondere dietro il calcolo.
+
+### B4 un warp per serie, senza trasposta
+
+Fino a B3 ogni serie è elaborata da un solo thread, e il parallelismo è solo **fra le serie**. B4 divide anche il lavoro **dentro la
+serie**: ogni serie è elaborata da un warp di 32 thread (*lane*), e il blocco da 256 thread elabora 8 serie insieme.
+
+**Le somme si dividono fra i lane.** Il lane $l$ legge i campioni $t = l,\ l + 32,\ l + 64, \dots$ e accumula le proprie somme
+parziali: le 10 somme dell'ADF, la media e le 11 autocovarianze (righe [R] dell'Algoritmo 1). Il totale si ottiene con una
+**riduzione nel warp**:
+
+```cpp
+__device__ real warpReduction_Sum(real val) {
+    for (int offset = warpSize / 2; offset > 0; offset /= 2)      // 16, 8, 4, 2, 1
+        val += __shfl_xor_sync(0xffffffff, val, offset);           // somma con il valore del lane (lane XOR offset)
+    return val;                                                     // ogni lane ha la somma di tutti i 32
+}
+```
+
+- `__shfl_xor_sync` legge un registro di un altro lane dello stesso warp, senza passare dalla shared memory e senza
+  `__syncthreads()`: i lane di un warp si scambiano i dati direttamente. Dopo 5 passi ogni lane ha il totale, e tutti i lane
+  conoscono $\hat d$ e $\hat\gamma_k$ senza altre comunicazioni. Per serie servono 22 riduzioni.
+- **Niente trasposta.** Allo stesso passo i 32 lane leggono 32 campioni consecutivi della stessa serie: nel layout del file
+  `[serie][t]` la lettura è già coalesced, quindi il kernel di trasposta e il secondo buffer sulla GPU non servono più.
+- **Grid-stride sui warp**: ogni warp elabora una serie, poi salta avanti di tutti i warp della griglia.
+
+**La ricorsione no.** Durbin-Levinson, AIC/BIC e Yule-Walker (righe [S]) sono una ricorsione su al più 10 ordini, sequenziale:
+non si divide fra i lane. In B4 tutti i 32 lane la ripetono uguale sulla stessa serie, e solo il lane 0 scrive il risultato.
+
+**Risultati** (validazione: in double $\hat d$ e $\hat p$ identici alla CPU).
+
+- **Il warp per serie conviene solo con serie lunghe.** In double, a $n = 128$ il calcolo di B4 è circa 5 volte più lento di B3
+  (14.2 ms contro 2.7) e raggiunge B3 solo a $n = 8192$. In float raggiunge B3 a $n = 512$-$1024$ e a $n = 8192$ è 1.3 volte più veloce.
+- **La parte che non si divide pesa sulle serie corte (Amdahl).** Con 128 campioni ogni lane somma solo 4 valori, mentre la
+  ricorsione costa uguale. In B3 un'istruzione di warp porta avanti la ricorsione di 32 serie diverse, in B4 di una sola: la stessa
+  parte costa 32 volte più istruzioni. Una prova senza la parte per ordini toglie circa 5-6 ms in double (a $n = 128$ il kernel
+  passa da 14.4 a 8.3 ms).
+- **Registri.** Il kernel usa 157 registri per thread e sta a un solo blocco (8 warp) per SM, e con poco lavoro per warp le attese
+  della memoria non si nascondono (ipotesi, insieme al costo delle 22 riduzioni).
+- **In float è molto più preciso.** A $n = 8192$ $\hat p$ AIC cambia in 5 serie su $10^4$ (B3: 97), BIC in 1 (B3: 37). Ogni lane somma
+  $n/32$ termini e le 32 somme parziali si combinano ad albero: l'errore di arrotondamento cresce molto meno che in una somma
+  sequenziale di $n$ termini. Conferma che in float l'errore veniva dalle somme lunghe.
+
+### B4b warp per le somme, un thread per serie per la ricorsione
+
+B4b tiene di B4 la parte che conviene (le somme divise fra i lane) e toglie quella ripetuta (la ricorsione). Ogni warp prende un
+**gruppo di 32 serie** e lavora in due fasi:
+
+1. **tutto il warp, una serie alla volta**: per $b = 0..31$ ADF e autocovarianze con le riduzioni, come in B4. Il lane 0 scrive
+   $\hat\gamma_0 .. \hat\gamma_{10}$, $N$ e $\hat d$ della serie $b$ nella riga $b$ di una tabella in **shared memory**;
+2. **ogni lane la sua serie**: il lane $b$ legge la riga $b$ e fa da solo Durbin-Levinson, AIC/BIC e Yule-Walker, come un thread di B3.
+
+```cpp
+__shared__ real gam[WARP_PER_BLOCCO][32][PMAX_ANALISI + 1];   // una tabella per warp: riga b = serie b del gruppo
+...
+for (int b = 0; b < 32; b++) { ... autocovarianze_warp(xi, n, dh, lane, gam[w][b]); }   // fase 1: il lane 0 scrive
+__syncwarp();                                                  // le righe diventano visibili a tutti i lane
+out[i] = identifica_da_gamma(gam[w][lane], Ns[w][lane]);       // fase 2: il lane b legge la sua riga
+__syncwarp();                                                  // prima del gruppo successivo, che riscrive la tabella
+```
+
+- **`__syncwarp()` e non `__syncthreads()`.** Ogni warp usa solo la propria tabella, quindi basta sincronizzare i 32 lane del warp,
+  non tutto il blocco. La prima barriera rende visibili le righe scritte dal lane 0, la seconda impedisce di riscriverle mentre un
+  altro lane le sta ancora leggendo (lo stesso problema della seconda barriera della trasposta in A4).
+- La parte per ordini costa ora come in B3: un'istruzione di warp porta avanti 32 serie diverse.
+- La tabella occupa 24 KB di shared memory per blocco in double. Validazione e tabelle di $\hat p$ sono identiche a B4, e `racecheck`
+  non trova errori.
+
+```{r b4b-calcolo, fig.cap="Calcolo sulla GPU per campione: B3 (thread per serie, trasposta + kernel), B4 (warp per serie) e B4b (warp per le somme, lane per la ricorsione), in double e in float. M = 10 000."}
+knitr::include_graphics("grafici/b4b_calcolo.png")
+```
+
+- **La ripetizione era il costo fisso.** A $n = 128$ il kernel scende da 14.1 a 9.1 ms in double, vicino agli 8.3 ms di B4 senza la
+  parte per ordini, e da 1.49 a 0.88 ms in float. Il guadagno su B4 è fino a 1.6 volte in double e 1.7 in float, e si riduce al
+  crescere di $n$, dove dominano le somme, uguali nelle due versioni.
+- **In float B4b è la versione più veloce da $n = 256$**: il totale è 4.1-5.3 volte OpenMP (B3: 3.0-5.1). A $n = 128$ resta meglio B3.
+- **In double B3 resta la migliore fino a $n = 4096$**, e i warp la superano solo a $n = 8192$. Il kernel è limitato dal calcolo in
+  double: dividere le somme fra i lane non riduce le operazioni da fare, e aggiunge le riduzioni.
+- **La mappatura migliore dipende dal tipo e da $n$**: il warp per serie conviene quando ogni lane ha abbastanza campioni da sommare
+  e il calcolo è veloce (float). La versione finale B6 usa il thread per serie di B3, la migliore in double.
+
+Tabelle complete (anche il confronto dei registri e dell'occupancy di B4b) in `prestazioni-modulo-B.Rmd`, sezioni 6-7.
+
+### B5 conteggi di d e p sulla GPU, 4 varianti
+
+### B6 serie divise in blocchi, assegnati a 3 stream
+
+### B7 il ciclo dei blocchi catturato come grafo
+
+### Validazione R modulo B
+
+- Autocovarianze, PACF e coefficienti coincidono con R (`acf` e `ar` con Yule-Walker) sulle stesse 140 serie, con errore massimo
+  $5.4 \cdot 10^{-12}$; $\hat p$ è identico con AIC e con BIC.
+- Con il $d$ vero, BIC ritrova $p$ dal 93% delle serie ($n = 128$) al 99.7% ($n = 8192$), come atteso dalla consistenza. AIC resta
+  intorno al 73% a ogni $n$ e sbaglia quasi sempre per eccesso.
+- Con $\hat d$, sulle serie con $d = 1$: BIC circa 72%, AIC circa 54%. L'errore del passo 1 si propaga al passo 2, quindi il limite
+  principale della procedura è il test ADF con $k = 0$.
+- L'errore medio dei coefficienti scende come $1/\sqrt{N}$ (pendenza $-0.52$ in scala log-log), come atteso per Yule-Walker.
+
+Dettagli in `confronto-identificazione.Rmd`.
+
+
+# Risultati
+
+*Da scrivere.*
+
+# Conclusioni
+
+*Da scrivere.*
+
+# Appendice: compilazione ed esecuzione {-}
+
+*Da scrivere (da `docs/07_comandi.md`).*

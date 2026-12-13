@@ -1,0 +1,273 @@
+---
+title: "Identificazione di p e stima Yule-Walker: versione seriale in C++ e confronto con R"
+author: "Marinato Federico"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(ggplot2)
+
+# cerca un file prima nella cartella indicata, poi in quella del documento
+trova <- function(cartella, nome) {
+  candidati <- c(file.path(cartella, nome), nome)
+  c(candidati[file.exists(candidati)], candidati[1])[1]
+}
+file_id  <- trova("../conteggi_p", "identificazione_seriale_M10000.csv")
+file_tab <- trova("../conteggi_p", "tabella_p_seriale_M10000.csv")
+file_err <- trova("../conteggi_p", "errore_phi_seriale_M10000.csv")
+ha_id  <- file.exists(file_id)
+ha_tab <- file.exists(file_tab)
+ha_err <- file.exists(file_err)
+
+# file .bin di una lunghezza n: versione completa, ridotta (prime 20 serie) o accanto al documento; NA se manca
+trova_bin <- function(n) {
+  nome <- sprintf("ar_M10000_n%d.bin", n)
+  candidati <- c(file.path(c("../dataset_serie_generate", "../dataset_adf20"), nome), nome)
+  candidati[file.exists(candidati)][1]
+}
+
+q   <- function(x) sprintf("%.1f%%", 100 * x)              # percentuale
+sci <- function(x) formatC(x, format = "e", digits = 1)    # errori in notazione scientifica
+TOL <- 1e-9
+```
+
+# 0. A cosa serve questo documento
+
+Il programma C++ `identificazione_seriale` (`modulo_B/B0_identificazione_seriale.cpp`, funzioni in
+`comuni/identificazione.h`) prende ogni serie, la differenzia $\hat d$ volte ($\hat d$ dal test ADF) e poi:
+
+1. calcola le autocovarianze $\hat\gamma_0, \dots, \hat\gamma_{10}$;
+2. con Durbin-Levinson ricava la varianza residua $\sigma^2_k$ e la PACF $\phi_{kk}$ per $k = 0, \dots, 10$;
+3. sceglie l'ordine $\hat p$ minimizzando AIC e BIC;
+4. stima i coefficienti $\hat\phi_1, \dots, \hat\phi_{\hat p}$ con le equazioni di Yule-Walker.
+
+È il riferimento per le versioni OpenMP e CUDA, quindi prima va verificato. Questo documento:
+
+- **sezione 1**: ricalcola in R i passi 1-4 sulle prime 20 serie di ogni lunghezza e li confronta con il C++;
+- **sezione 2**: su tutte le 10 000 serie, misura quanto spesso $\hat p$ coincide con il $p$ vero;
+- **sezione 3**: misura l'errore dei coefficienti stimati quando $\hat p = p$;
+- **sezione 4**: riassume.
+
+| file | contenuto | usato in |
+|---|---|---|
+| `conteggi_p/identificazione_seriale_M10000.csv` | $\hat d$, $\hat\gamma$, PACF, $\hat p$ e $\hat\phi$ delle prime 20 serie per $n$ | sezione 1 |
+| `conteggi_p/tabella_p_seriale_M10000.csv` | distribuzione di $\hat p$ per classe ($p$, $d$), $d$ usato e criterio | sezione 2 |
+| `conteggi_p/errore_phi_seriale_M10000.csv` | errore medio dei coefficienti sulle serie con $\hat p = p$ | sezione 3 |
+| `dataset_serie_generate/*.bin` oppure `dataset_adf20/*.bin` | le serie (bastano le prime 20, come per `confronto-adf-seriale.Rmd`) | sezione 1 |
+
+```{r stato-file, echo=FALSE, results='asis'}
+mancanti <- c(file_id, file_tab, file_err)[!c(ha_id, ha_tab, ha_err)]
+if (length(mancanti) > 0)
+  cat("**Attenzione:** file non trovati, i blocchi che li usano sono saltati:", paste0("`", mancanti, "`", collapse = ", "), "\n")
+```
+
+# 1. Confronto con R sulle singole serie
+
+Per ogni serie salvata si legge la serie originale dal `.bin`, si differenzia $\hat d$ volte (lo stesso $\hat d$ del C++)
+e si usano le funzioni standard di R:
+
+| quantità | in R | confronto |
+|---|---|---|
+| $\hat\gamma_0..\hat\gamma_{10}$ | `acf(w, lag.max = 10, type = "covariance", demean = TRUE)` | errore relativo a $\hat\gamma_0$ |
+| PACF $\phi_{11}..\phi_{10,10}$ | `ar(w, order.max = 10, method = "yule-walker")$partialacf` | errore assoluto |
+| $\hat p$ AIC, $\hat\phi$ | `$order` e `$ar` dello stesso `ar` (con `aic = TRUE`) | uguale, errore assoluto |
+| $\hat p$ BIC, $\hat\phi$ | dal vettore `$aic` di R (sotto), poi `ar(w, aic = FALSE, order.max = p)` | uguale, errore assoluto |
+
+R non calcola il BIC in `ar`, ma restituisce le differenze $\mathrm{AIC}(k) - \min_j \mathrm{AIC}(j)$ con
+$\mathrm{AIC}(k) = N \log \sigma^2_k + 2k + 2$. Poiché $\mathrm{BIC}(k) = N \log \sigma^2_k + k \log N$, vale
+$\mathrm{BIC}(k) = \mathrm{AIC}(k) + k(\log N - 2) + \text{costante}$, e la costante non cambia l'argmin.
+In entrambi i programmi, a parità di criterio vince il $k$ più piccolo (`which.min` restituisce il primo minimo).
+
+```{r confronto-r, eval=ha_id}
+leggi_serie <- function(f, nser, n) {          # prime nser serie, matrice nser x n
+  con <- file(f, "rb"); on.exit(close(con))
+  magic <- rawToChar(readBin(con, "raw", 8)[1:7])
+  campi <- readBin(con, "integer", 4, size = 4, endian = "little")   # version, m, n, bytes
+  stopifnot(magic == "ARSERIE", campi[1] == 1, campi[3] == n, campi[4] == 8)
+  readBin(con, "raw", 8)                       # seed, non usato
+  v <- readBin(con, "double", n = nser * n, size = 8, endian = "little")
+  stopifnot(length(v) == nser * n)
+  matrix(v, nrow = nser, ncol = n, byrow = TRUE)
+}
+
+id <- read.csv(file_id)
+K  <- 0:10
+mx <- function(v) if (length(v) > 0) max(abs(v)) else 0          # errore massimo (0 se nessun coefficiente)
+coef_c <- function(riga, pref, p)                                 # coefficienti C++ phi_1..phi_p
+  if (p > 0) as.numeric(unlist(riga[paste0(pref, seq_len(p))])) else numeric(0)
+coef_r <- function(w, p)                                          # coefficienti R di un AR(p) Yule-Walker
+  if (p > 0) as.numeric(ar(w, aic = FALSE, order.max = p, method = "yule-walker", demean = TRUE)$ar) else numeric(0)
+
+nn <- sort(unique(id$n))
+nn <- nn[!is.na(sapply(nn, trova_bin))]        # solo le lunghezze di cui c'e' il .bin
+
+ris <- do.call(rbind, lapply(nn, function(n) {
+  righe <- id[id$n == n, ]
+  Z <- leggi_serie(trova_bin(n), max(righe$serie) + 1, n)
+  do.call(rbind, lapply(seq_len(nrow(righe)), function(r) {
+    rg <- righe[r, ]
+    z  <- Z[rg$serie + 1, ]
+    w  <- if (rg$d_hat == 1) diff(z) else z    # serie su cui si stima
+    N  <- length(w)
+
+    g_r   <- as.numeric(acf(w, lag.max = 10, type = "covariance", demean = TRUE, plot = FALSE)$acf)
+    fit   <- ar(w, aic = TRUE, order.max = 10, method = "yule-walker", demean = TRUE)
+    p_bic <- which.min(fit$aic + K * (log(N) - 2)) - 1
+
+    g_c    <- as.numeric(unlist(rg[paste0("gamma", K)]))
+    pacf_c <- as.numeric(unlist(rg[paste0("pacf", 1:10)]))
+    data.frame(
+      n = n, serie = rg$serie, N_ok = (rg$N == N),
+      err_gamma = max(abs(g_c - g_r)) / g_r[1],
+      err_pacf  = mx(pacf_c - as.numeric(fit$partialacf)),
+      p_aic_c = rg$p_aic, p_aic_r = fit$order,
+      p_bic_c = rg$p_bic, p_bic_r = p_bic,
+      # coefficienti confrontati solo se l'ordine coincide (altrimenti la differenza non ha senso)
+      err_phi_aic = if (rg$p_aic == fit$order) mx(coef_c(rg, "phi_aic", fit$order) - as.numeric(fit$ar)) else NA,
+      err_phi_bic = if (rg$p_bic == p_bic)     mx(coef_c(rg, "phi_bic", p_bic) - coef_r(w, p_bic)) else NA)
+  }))
+}))
+
+riass <- do.call(rbind, lapply(split(ris, ris$n), function(r) data.frame(
+  n = r$n[1], serie = nrow(r),
+  `N uguale` = sum(r$N_ok),
+  `max err gamma` = sci(max(r$err_gamma)),
+  `max err PACF`  = sci(max(r$err_pacf)),
+  `p AIC uguali`  = sum(r$p_aic_c == r$p_aic_r),
+  `p BIC uguali`  = sum(r$p_bic_c == r$p_bic_r),
+  `max err phi`   = sci(max(c(r$err_phi_aic, r$err_phi_bic), na.rm = TRUE)),
+  check.names = FALSE)))
+knitr::kable(riass, row.names = FALSE, align = "r",
+             caption = "Confronto C++ contro R, prime 20 serie per lunghezza")
+
+tutto_ok <- all(ris$N_ok) && all(ris$err_gamma < TOL) && all(ris$err_pacf < TOL) &&
+            all(ris$p_aic_c == ris$p_aic_r) && all(ris$p_bic_c == ris$p_bic_r) &&
+            all(c(ris$err_phi_aic, ris$err_phi_bic) < TOL, na.rm = TRUE)
+```
+
+```{r esito-r, echo=FALSE, results='asis', eval=ha_id}
+if (tutto_ok) {
+  cat(sprintf("**Esito:** su %d serie ($n$ = %s) autocovarianze, PACF e coefficienti coincidono con R entro $10^{-9}$ ",
+              nrow(ris), paste(nn, collapse = ", ")),
+      sprintf("(errore massimo %s) e $\\hat p$ è identico per AIC e BIC.\n",
+              sci(max(c(ris$err_gamma, ris$err_pacf, ris$err_phi_aic, ris$err_phi_bic), na.rm = TRUE))))
+} else {
+  cat("**Esito: ci sono differenze oltre la tolleranza.** Serie coinvolte:\n\n")
+  print(knitr::kable(subset(ris, !N_ok | err_gamma >= TOL | err_pacf >= TOL | p_aic_c != p_aic_r | p_bic_c != p_bic_r |
+                                 (!is.na(err_phi_aic) & err_phi_aic >= TOL) | (!is.na(err_phi_bic) & err_phi_bic >= TOL))))
+}
+```
+
+Nota: come `var.pred` R riporta $\sigma^2_p \cdot N / (N - p - 1)$ e non $\sigma^2_p$; il C++ non scrive la varianza
+residua, quindi la differenza di convenzione qui non entra.
+
+# 2. Quanto spesso si ritrova p (tutte le serie)
+
+Dalla tabella del C++: per ogni classe ($p$, $d$), lunghezza $n$, $d$ usato (stimato dall'ADF oppure vero) e criterio,
+la frazione di serie con $\hat p = p$, quella con $\hat p > p$ (ordine sovrastimato) e quella con $\hat p < p$.
+
+```{r tabella-p, eval=ha_tab}
+tab <- read.csv(file_tab)
+colp <- paste0("p", 0:10)
+conta <- as.matrix(tab[, colp])                            # conteggi di p_hat = 0..10
+tab$giuste <- conta[cbind(seq_len(nrow(tab)), tab$p + 1)]
+tab$sopra  <- sapply(seq_len(nrow(tab)), function(r) sum(conta[r, colp[(0:10) > tab$p[r]]]))
+tab$sotto  <- tab$serie - tab$giuste - tab$sopra
+
+# frazioni sommate su p (tutte le classi con lo stesso d)
+agg <- aggregate(cbind(serie, giuste, sopra, sotto) ~ n + d + d_usato + criterio, data = tab, FUN = sum)
+agg$frazione <- agg$giuste / agg$serie
+agg$sovrastima <- agg$sopra / agg$serie
+agg$sottostima <- agg$sotto / agg$serie
+
+ggplot(agg, aes(n, frazione, colour = criterio, linetype = d_usato)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ d, labeller = label_both) +
+  scale_x_continuous(trans = "log2", breaks = unique(agg$n)) +
+  scale_y_continuous(labels = function(y) q(y), limits = c(0, 1)) +
+  labs(x = "lunghezza n", y = expression("frazione con " * hat(p) == p), linetype = "d usato",
+       title = "Ordine p ritrovato, per d vero")
+
+larga <- reshape(agg[agg$d_usato == "vero", c("n", "d", "criterio", "frazione", "sovrastima")],
+                 idvar = c("n", "d"), timevar = "criterio", direction = "wide")
+larga <- larga[order(larga$d, larga$n), ]
+larga[-(1:2)] <- lapply(larga[-(1:2)], q)
+knitr::kable(larga, row.names = FALSE,
+             caption = "Con il d vero: frazione con p corretto e con p sovrastimato, AIC e BIC")
+```
+
+```{r commento-p, echo=FALSE, results='asis', eval=ha_tab}
+v  <- agg[agg$d_usato == "vero", ]
+d1 <- agg[agg$d == 1, ]
+cat(sprintf(paste0(
+  "Con il $d$ vero, **BIC** ritrova $p$ in una frazione che va da %s ($n$ = %d) a %s ($n$ = %d), mentre **AIC** resta fra %s e %s ",
+  "a ogni lunghezza: quando sbaglia, AIC **sovrastima** l'ordine (fino a %s delle serie). È il comportamento atteso: ",
+  "la penalità di BIC ($k \\log N$) cresce con $N$ e lo rende consistente, quella di AIC ($2k$) no.\n\n",
+  "Con il $d$ **stimato**, le serie con $d = 0$ non cambiano (l'ADF le riconosce quasi sempre), mentre per $d = 1$ la frazione ",
+  "scende (BIC: %s contro %s con il $d$ vero, a $n$ = %d): quando l'ADF sceglie $\\hat d = 0$ su una serie integrata, ",
+  "l'AR stimato sui livelli assorbe la radice unitaria con un ritardo in più e $\\hat p$ tende a uscire $p + 1$.\n"),
+  q(min(v$frazione[v$criterio == "BIC"])), min(v$n), q(max(v$frazione[v$criterio == "BIC"])), max(v$n),
+  q(min(v$frazione[v$criterio == "AIC"])), q(max(v$frazione[v$criterio == "AIC"])),
+  q(max(v$sovrastima[v$criterio == "AIC"])),
+  q(d1$frazione[d1$criterio == "BIC" & d1$d_usato == "stimato" & d1$n == max(d1$n)]),
+  q(d1$frazione[d1$criterio == "BIC" & d1$d_usato == "vero" & d1$n == max(d1$n)]), max(d1$n)))
+```
+
+L'ultima affermazione (ritardo in più) è un'ipotesi da controllare sulla tabella: per $d = 1$ con $d$ stimato
+la colonna `p + 1` dovrebbe raccogliere la maggior parte degli errori, con entrambi i criteri.
+
+```{r controllo-p-piu-uno, eval=ha_tab}
+s <- tab[tab$d == 1 & tab$d_usato == "stimato", ]
+s$p_piu_uno <- conta[as.integer(rownames(s)), ][cbind(seq_len(nrow(s)), pmin(s$p + 2, 11))]
+s1 <- aggregate(cbind(serie, giuste, p_piu_uno) ~ n + criterio, data = s, FUN = sum)
+s1$errate <- s1$serie - s1$giuste
+s1 <- s1[order(s1$criterio, s1$n), ]
+knitr::kable(data.frame(n = s1$n, criterio = s1$criterio, serie = s1$serie,
+                        `p corretto` = q(s1$giuste / s1$serie),
+                        `errore` = q(s1$errate / s1$serie),
+                        `p + 1` = q(s1$p_piu_uno / s1$serie),
+                        `p + 1 sugli errori` = q(s1$p_piu_uno / s1$errate),
+                        check.names = FALSE),
+             row.names = FALSE, align = "r",
+             caption = "d = 1, d stimato: frazione di serie con p corretto, errore totale e p + 1 (anche come quota degli errori)")
+```
+
+# 3. Errore dei coefficienti
+
+Sulle serie con $\hat p = p$, il C++ calcola $\frac{1}{p}\sum_{j=1}^{p} |\hat\phi_j - \phi_j|$ rispetto ai coefficienti
+veri del `.meta` e ne fa la media per classe. Lo stimatore di Yule-Walker è consistente con errore dell'ordine di
+$1/\sqrt{N}$: in scala doppia logaritmica le curve dovrebbero scendere con pendenza circa $-1/2$ (linea tratteggiata).
+
+```{r errore-phi, eval=ha_err}
+ep <- read.csv(file_err)
+ep <- ep[!is.na(ep$err_medio) & ep$criterio == "BIC", ]
+rif <- data.frame(n = range(ep$n))
+rif$err <- max(ep$err_medio[ep$n == min(ep$n)]) * sqrt(min(ep$n) / rif$n)
+
+ggplot(ep, aes(n, err_medio, colour = factor(p))) +
+  geom_line() + geom_point(size = 1) +
+  geom_line(data = rif, aes(n, err), colour = "grey40", linetype = "dashed", inherit.aes = FALSE) +
+  facet_grid(d_usato ~ d, labeller = label_both) +
+  scale_x_continuous(trans = "log2", breaks = unique(ep$n)) + scale_y_log10() +
+  labs(x = "lunghezza n", y = "errore medio |phi stimato - phi vero|", colour = "p vero",
+       title = "Errore dei coefficienti (serie con p corretto, BIC)")
+
+pend <- coef(lm(log(err_medio) ~ log(n), data = ep[ep$d_usato == "vero", ]))[2]
+```
+
+```{r commento-phi, echo=FALSE, results='asis', eval=ha_err}
+cat(sprintf("Pendenza stimata (tutte le classi insieme, $d$ vero): %.2f, da confrontare con il valore teorico $-0.5$.\n", pend))
+```
+
+# 4. Riepilogo
+
+```{r riepilogo, echo=FALSE, results='asis'}
+if (ha_id)  cat("- **Correttezza:**", if (tutto_ok) "il C++ coincide con R (`acf`, `ar` Yule-Walker) su tutte le serie confrontate: è un riferimento valido per OpenMP e CUDA." else "ci sono differenze con R (sezione 1).", "\n")
+if (ha_tab) cat("- **Scelta di p:** BIC ritrova l'ordine vero molto più spesso di AIC, che sovrastima; l'errore dell'ADF su $d = 1$ si propaga a $\\hat p$.\n")
+if (ha_err) cat(sprintf("- **Coefficienti:** l'errore scende con $n$ con pendenza %.2f in scala logaritmica (attesa $-0.5$).\n", pend))
+```

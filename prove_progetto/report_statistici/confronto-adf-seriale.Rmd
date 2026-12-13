@@ -1,0 +1,469 @@
+---
+title: "Test di stazionarietà ADF: versione seriale in C++ e confronto con R"
+author: "Marinato Federico"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(ggplot2)
+ha_urca <- requireNamespace("urca", quietly = TRUE)
+dir.create("../grafici", showWarnings = FALSE)
+
+# cerca un file prima nella cartella indicata, poi in quella del documento
+trova <- function(cartella, nome) {
+  candidati <- c(file.path(cartella, nome), nome)
+  c(candidati[file.exists(candidati)], candidati[1])[1]
+}
+file_tau   <- trova("../conteggi_adf", "conteggi_staz_seriale_M10000.csv")
+file_tab   <- trova("../conteggi_adf", "tabella_d_seriale_M10000.csv")
+file_rw    <- trova("../conteggi_adf", "quantili_rw.csv")
+
+# file .bin di una lunghezza n: versione completa, ridotta (prime 20 serie) o accanto al documento; NA se manca
+trova_bin <- function(n) {
+  nome <- sprintf("ar_M10000_n%d.bin", n)
+  candidati <- c(file.path(c("../dataset_serie_generate", "../dataset_adf20"), nome), nome)
+  candidati[file.exists(candidati)][1]
+}
+
+q <- function(x) sprintf("%.1f%%", 100 * x)   # percentuale
+CRIT <- -2.86     # stesso valore critico del programma C++
+```
+
+# 0. A cosa serve questo documento
+
+Il programma C++ `analisi_adf_seriale` applica a ogni serie del dataset il test di Dickey-Fuller e stima l'ordine di
+differenziazione $d$. È il **riferimento** con cui verranno confrontate le versioni OpenMP e CUDA, quindi prima va
+verificato lui stesso. Questo documento:
+
+- **sezione 1**: richiama la teoria necessaria;
+- **sezioni 2-4**: legge i $\tau$ scritti dal programma, li ricalcola in R sulle stesse serie e controlla che
+  coincidano fino a circa $10^{-9}$;
+- **sezione 5**: verifica la regola che trasforma i $\tau$ in $\hat d$;
+- **sezione 6**: misura quanto spesso si ritrova il $d$ vero, su tutte le 10 000 serie;
+- **sezione 7**: spiega gli errori osservati;
+- **sezione 8**: verifica il test su random walk puri (Monte Carlo);
+- **sezione 9**: riassume i risultati.
+
+I tempi del seriale e delle versioni parallele sono in `prestazioni-modulo-A.Rmd`.
+
+**Per rigenerarlo**, accanto a questo file (o nelle sottocartelle indicate) servono:
+
+| file | contenuto | usato in |
+|---|---|---|
+| `conteggi_adf/conteggi_staz_seriale_M10000.csv` | $\tau_0$, $\tau_1$, $\hat d$ delle prime 20 serie per ogni $n$ | sezioni 2-5 |
+| `conteggi_adf/tabella_d_seriale_M10000.csv` | conteggi di $\hat d$ per classe, tutte le serie | sezioni 6-7 |
+| `conteggi_adf/quantili_rw.csv` | quantili di $\tau_0$ e tasso di rifiuto sui random walk | sezione 8 |
+| `dataset_serie_generate/*.bin` oppure `dataset_adf20/*.bin` | le serie (almeno una lunghezza) | sezioni 3-5 |
+
+Se manca un CSV, i blocchi che lo usano vengono saltati; se manca qualche `.bin`, si confrontano solo le lunghezze disponibili.
+In entrambi i casi il documento lo segnala. Pacchetti: `ggplot2`;
+`urca` è facoltativo (`install.packages("urca")`): senza di esso il confronto si fa solo con `lm`.
+
+Dei `.bin` si leggono solo le prime 20 serie. Se non si vuole copiare l'intero dataset (circa 1.3 GB), bastano i primi byte
+di ogni file, circa 2.6 MB in totale. Da `prove_progetto/`:
+
+```bash
+mkdir -p dataset_adf20
+for n in 128 256 512 1024 2048 4096 8192; do
+  head -c $((32 + 20*n*8)) dataset_serie_generate/ar_M10000_n$n.bin > dataset_adf20/ar_M10000_n$n.bin
+done
+```
+
+```{r stato-file, echo=FALSE, results='asis'}
+ha_tau   <- file.exists(file_tau)
+ha_tab   <- file.exists(file_tab)
+ha_rw    <- file.exists(file_rw)
+mancanti <- c(if (!ha_tau) file_tau, if (!ha_tab) file_tab, if (!ha_rw) file_rw)
+ha_dati <- FALSE
+if (ha_tau) {
+  nn_csv  <- sort(unique(read.csv(file_tau)$n))
+  f_bin   <- vapply(nn_csv, trova_bin, character(1))
+  nn      <- nn_csv[!is.na(f_bin)]             # lunghezze per cui il .bin e' disponibile
+  ha_dati <- length(nn) > 0                    # basta una lunghezza per fare il confronto
+  if (anyNA(f_bin)) mancanti <- c(mancanti, sprintf("ar_M10000_n%d.bin", nn_csv[is.na(f_bin)]))
+}
+if (length(mancanti) > 0) {
+  cat("**Attenzione, file mancanti** (i blocchi relativi sono saltati; per i `.bin` si confrontano solo le lunghezze disponibili):\n\n")
+  cat(paste0("- `", mancanti, "`\n"), sep = "")
+} else cat("Tutti i file richiesti sono presenti.\n")
+if (!ha_urca) cat("\nIl pacchetto `urca` non è installato: i confronti con `ur.df` e con i quantili di MacKinnon sono saltati.\n")
+```
+
+# 1. Contesto teorico
+
+## 1.1 Perché la stazionarietà
+
+Una serie è (debolmente) **stazionaria** se media e autocovarianze non dipendono dal tempo. Il primo passo della procedura
+di **Box-Jenkins** è renderla tale: una serie è **integrata di ordine $d$**, $I(d)$, se occorre differenziarla $d$ volte
+per ottenere una serie stazionaria. La differenza prima è $\Delta X_t = X_t - X_{t-1}$.
+
+Le serie del dataset sono ARIMA$(p, d, 0)$ con $p = 1,\dots,5$ e $d \in \{0, 1\}$: un AR$(p)$ stazionario, eventualmente
+cumulato una volta. Poiché $p$ e $d$ veri sono noti, si può misurare quante volte l'analisi li ritrova. Qui si tratta solo $d$.
+
+## 1.2 Il test di Dickey-Fuller
+
+Nel modello AR(1) $X_t = c + \phi X_{t-1} + \varepsilon_t$ la serie è stazionaria se $|\phi| < 1$, mentre per $\phi = 1$ ha una
+**radice unitaria** (per $c = 0$ è un random walk). Sottraendo $X_{t-1}$:
+
+$$\Delta X_t = c + \gamma X_{t-1} + \varepsilon_t, \qquad \gamma = \phi - 1 .$$
+
+Le ipotesi sono $H_0: \gamma = 0$ (radice unitaria) contro $H_1: \gamma < 0$ (stazionarietà). La statistica è il rapporto
+
+$$\tau = \frac{\hat\gamma}{\mathrm{SE}(\hat\gamma)},$$
+
+che ha la forma di una statistica t, ma sotto $H_0$ **non segue una t di Student**, perché il regressore $X_{t-1}$ non è
+stazionario. Ha una distribuzione propria, spostata verso valori negativi: con la costante, il quantile asintotico al 5%
+è circa $-2.86$. Si rifiuta $H_0$ se $\tau < -2.86$.
+
+Nella versione *augmented* (ADF) si aggiungono $k$ ritardi $\Delta X_{t-1}, \dots, \Delta X_{t-k}$ per assorbire
+l'autocorrelazione dei residui. Il progetto usa **$k = 0$**: è la scelta più semplice da parallelizzare (bastano cinque somme
+per serie), e il suo limite è discusso nella sezione 7.
+
+## 1.3 Le cinque somme
+
+Con $x_t = X_{t-1}$, $y_t = \Delta X_t$ e $N$ osservazioni, i minimi quadrati danno
+
+$$S_{xx} = \sum x^2 - \frac{(\sum x)^2}{N}, \qquad
+  S_{xy} = \sum xy - \frac{\sum x \sum y}{N}, \qquad
+  S_{yy} = \sum y^2 - \frac{(\sum y)^2}{N},$$
+
+$$\hat\gamma = \frac{S_{xy}}{S_{xx}}, \qquad
+  \hat\sigma^2 = \frac{S_{yy} - \hat\gamma S_{xy}}{N - 2}, \qquad
+  \tau = \hat\gamma \Big/ \sqrt{\hat\sigma^2 / S_{xx}} .$$
+
+Il programma calcola nella stessa passata due statistiche, quindi dieci somme:
+
+- $\tau_0$, test sulla serie $X$ ($N = n - 1$);
+- $\tau_1$, test sulla serie differenziata $\Delta X$ ($N = n - 2$).
+
+## 1.4 La regola per $\hat d$
+
+1. se $\tau_0 < -2.86$ la serie è giudicata stazionaria: $\hat d = 0$;
+2. altrimenti, se $\tau_1 < -2.86$ basta una differenza: $\hat d = 1$;
+3. altrimenti $\hat d = 2$, da leggere come "almeno 2" (caso assente dal dataset).
+
+# 2. Lettura dei $\tau$ calcolati in C++
+
+Il CSV contiene le prime 20 serie di ogni lunghezza. I $\tau$ sono scritti con 17 cifre significative, sufficienti a
+ricostruire esattamente il `double` di partenza: con 6 decimali un confronto a $10^{-9}$ non avrebbe senso.
+Gli indici `serie` partono da 0, come in C.
+
+```{r leggi-tau, eval=ha_tau}
+cpp <- read.csv(file_tau)
+head(cpp)
+
+# controllo di coerenza: 20 serie per ogni n
+table(cpp$n)
+stopifnot(!anyDuplicated(cpp[, c("n", "serie")]))
+```
+
+# 3. Lettura delle serie e calcolo in R
+
+I file `.bin` hanno un'intestazione di 32 byte, poi i valori `double` serie per serie (layout `[serie][t]`).
+Il calcolo in R è fatto in **due modi**:
+
+- `lm(dy ~ x)`: minimi quadrati con fattorizzazione QR, un algoritmo diverso dalle somme del C++;
+- `urca::ur.df(y, type = "drift", lags = 0)`, se `urca` è installato: l'implementazione standard del test in R.
+  Con `type = "drift"` (costante, senza trend) la statistica si chiama `tau2`. Al suo interno `ur.df` usa `lm`,
+  quindi non è un secondo algoritmo indipendente: conferma che modello e convenzioni (costante, $k = 0$) siano quelli standard.
+
+```{r funzioni}
+leggi_serie <- function(f, nser, n) {          # prime nser serie, matrice nser x n
+  con <- file(f, "rb"); on.exit(close(con))
+  magic <- rawToChar(readBin(con, "raw", 8)[1:7])
+  campi <- readBin(con, "integer", 4, size = 4, endian = "little")   # version, m, n, bytes
+  stopifnot(magic == "ARSERIE", campi[1] == 1, campi[3] == n, campi[4] == 8)
+  readBin(con, "raw", 8)                       # seed, non usato
+  v <- readBin(con, "double", n = nser * n, size = 8, endian = "little")
+  stopifnot(length(v) == nser * n)
+  matrix(v, nrow = nser, ncol = n, byrow = TRUE)
+}
+
+tau_lm <- function(z) {                        # regressione di diff(z) su z[t-1], con costante
+  dy <- diff(z)
+  x  <- z[-length(z)]
+  coef(summary(lm(dy ~ x)))["x", "t value"]
+}
+
+tau_urca <- function(z) {
+  if (!ha_urca) return(NA_real_)
+  as.numeric(urca::ur.df(z, type = "drift", lags = 0)@teststat[1, "tau2"])
+}
+```
+
+```{r calcolo-r, eval=ha_tau && ha_dati}
+ris <- do.call(rbind, lapply(nn, function(n) {
+  righe <- cpp[cpp$n == n, ]
+  Z <- leggi_serie(trova_bin(n), max(righe$serie) + 1, n)
+  do.call(rbind, lapply(righe$serie, function(i) {
+    z <- Z[i + 1, ]                            # indice C (da 0) -> indice R (da 1)
+    data.frame(n = n, serie = i,
+               tau0_lm = tau_lm(z),   tau1_lm = tau_lm(diff(z)),
+               tau0_ur = tau_urca(z), tau1_ur = tau_urca(diff(z)))
+  }))
+}))
+conf <- merge(cpp, ris, by = c("n", "serie"))
+conf <- conf[order(conf$n, conf$serie), ]
+stopifnot(nrow(conf) == sum(cpp$n %in% nn))
+cat("lunghezze confrontate:", nn, "\n")
+head(conf)
+```
+
+# 4. Confronto: i $\tau$ coincidono?
+
+Si usa l'**errore relativo** $|\tau_{C++} - \tau_R| / |\tau_R|$, con soglia $10^{-9}$. Non si richiede l'uguaglianza esatta:
+le somme in virgola mobile dipendono dall'ordine delle operazioni e dall'algoritmo, quindi è normale una differenza di poche
+unità negli ultimi bit (la precisione relativa di un `double` è circa $2 \cdot 10^{-16}$).
+
+```{r confronto, eval=ha_tau && ha_dati}
+SOGLIA <- 1e-9
+err <- function(a, b) abs(a - b) / abs(b)
+
+e <- rbind(
+  data.frame(n = conf$n, statistica = "tau0", metodo = "lm",    errore = err(conf$tau0, conf$tau0_lm)),
+  data.frame(n = conf$n, statistica = "tau1", metodo = "lm",    errore = err(conf$tau1, conf$tau1_lm)),
+  data.frame(n = conf$n, statistica = "tau0", metodo = "ur.df", errore = err(conf$tau0, conf$tau0_ur)),
+  data.frame(n = conf$n, statistica = "tau1", metodo = "ur.df", errore = err(conf$tau1, conf$tau1_ur)))
+if (!ha_urca) e <- e[e$metodo == "lm", ]       # senza urca la colonna e' tutta NA
+
+riass <- aggregate(errore ~ n + statistica + metodo, e, max)
+tab_err <- xtabs(errore ~ n + paste(statistica, metodo), riass)
+tab_err <- as.data.frame.matrix(tab_err)
+tab_err <- cbind(n = rownames(tab_err), as.data.frame(lapply(tab_err, format, digits = 2, scientific = TRUE),
+                                                    check.names = FALSE))
+knitr::kable(tab_err, row.names = FALSE, caption = "Errore relativo massimo tra C++ e R (20 serie per ogni n)")
+
+tutto_ok <- !anyNA(e$errore) && all(e$errore < SOGLIA)
+```
+
+```{r esito, eval=ha_tau && ha_dati, echo=FALSE, results='asis'}
+cat(sprintf("**Esito: %s.** Confronti eseguiti: %d; errore relativo massimo: %.1e (soglia %.0e).\n",
+            if (tutto_ok) "i valori coincidono entro la soglia" else "ALMENO UN VALORE FUORI SOGLIA O NON DEFINITO",
+            nrow(e), max(e$errore, na.rm = TRUE), SOGLIA))
+```
+
+```{r grafico-errori, eval=ha_tau && ha_dati, fig.width=7, fig.height=4}
+# gli errori nulli non sono rappresentabili in scala logaritmica: si portano a 1e-17
+e$errore_grafico <- pmax(e$errore, 1e-17)
+g1 <- ggplot(e, aes(x = factor(n), y = errore_grafico, colour = statistica)) +
+  geom_hline(yintercept = SOGLIA, linetype = "dashed") +
+  geom_point(position = position_jitter(width = 0.15, height = 0, seed = 1), alpha = 0.6) +
+  facet_wrap(~ metodo) +
+  scale_y_log10() +
+  labs(x = "n", y = "errore relativo", colour = "") +
+  theme_minimal()
+ggsave("../grafici/adf_errore_cpp_r.png", g1, width = 7, height = 4, dpi = 200)
+g1
+```
+
+**Come leggere il grafico.** Ogni punto è una serie, la linea tratteggiata è la soglia. Un errore che crescesse molto con $n$
+indicherebbe un problema di **cancellazione**: nelle serie $I(1)$ $\sum x^2$ e $(\sum x)^2/N$ possono essere numeri grandi e
+vicini, e la loro differenza perde cifre. In `double`, per $n \le 8192$, ci si aspetta di restare lontani dalla soglia;
+in `float`, sulla GPU, l'effetto andrà misurato.
+
+# 5. Verifica della regola per $\hat d$
+
+Si riapplica in R la regola della sezione 1.4 ai $\tau$ calcolati con `lm` e si confronta con la colonna `d_hat` del C++.
+Le due decisioni potrebbero differire solo se un $\tau$ cadesse a ridosso di $-2.86$.
+
+```{r dhat, eval=ha_tau && ha_dati}
+conf$d_hat_r <- with(conf, ifelse(tau0_lm < CRIT, 0, ifelse(tau1_lm < CRIT, 1, 2)))
+table(Cpp = conf$d_hat, R = conf$d_hat_r)
+cat("decisioni diverse:", sum(conf$d_hat != conf$d_hat_r), "su", nrow(conf), "\n")
+cat("distanza minima di un tau dalla soglia:",
+    format(min(abs(c(conf$tau0_lm, conf$tau1_lm) - CRIT)), digits = 3), "\n")
+```
+
+# 6. Quanto spesso si ritrova il $d$ vero
+
+Le 20 serie servono a controllare il **calcolo**; per valutare il **test** si usano tutte le 10 000 serie di ogni $n$ (1000 per
+ciascuna delle 10 classi $(p, d)$). I conteggi sono quelli stampati dal programma, salvati in `tabella_d_seriale.csv`.
+
+```{r tabella, eval=ha_tab}
+tab <- read.csv(file_tab)
+stopifnot(all(tab$dhat0 + tab$dhat1 + tab$dhat2 == tab$serie))
+tab$corrette <- ifelse(tab$d == 0, tab$dhat0, tab$dhat1) / tab$serie
+
+wide <- xtabs(corrette ~ paste0("d=", d, ", p=", p) + n, tab)
+knitr::kable(as.data.frame.matrix(wide), digits = 3,
+             caption = "Frazione di serie con d stimato corretto, per classe (righe) e lunghezza n (colonne)")
+```
+
+```{r grafico-d, eval=ha_tab, fig.width=7, fig.height=4}
+tab$d_vero <- paste("d vero =", tab$d)
+g2 <- ggplot(tab, aes(x = n, y = corrette, colour = factor(p), group = p)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ d_vero) +
+  scale_x_continuous(trans = "log2", breaks = sort(unique(tab$n))) +
+  scale_colour_viridis_d(end = 0.9) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = "n (scala log2)", y = "frazione con d corretto", colour = "p vero") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("../grafici/adf_d_corretto.png", g2, width = 7, height = 4, dpi = 200)
+g2
+```
+
+```{r sintesi-d, eval=ha_tab, echo=FALSE, results='asis'}
+c0 <- tab$corrette[tab$d == 0]; c1 <- tab$corrette[tab$d == 1]
+cat(sprintf(paste0("- Classi con $d = 0$: frazione corretta tra %s e %s.\n",
+                   "- Classi con $d = 1$: frazione corretta tra %s e %s; negli altri casi ",
+                   "si rifiuta $H_0$ a torto e si sceglie $\\hat d = 0$.\n",
+                   "- Serie con $\\hat d = 2$ (\"almeno 2\"): %d su %d.\n"),
+            q(min(c0)), q(max(c0)), q(min(c1)), q(max(c1)), sum(tab$dhat2), sum(tab$serie)))
+m <- aggregate(corrette ~ p, tab[tab$d == 1, ], mean)
+cat("- Media su $n$ della frazione corretta per $d = 1$: ",
+    paste(sprintf("p = %d: %s", m$p, q(m$corrette)), collapse = "; "), ".\n", sep = "")
+```
+
+# 7. Perché il test sbaglia con $d = 1$
+
+Per le serie con $d = 1$ l'ipotesi nulla è vera, quindi un test al 5% dovrebbe rifiutarla circa nel 5% dei casi. La frazione
+di rifiuti osservata è questa:
+
+```{r rifiuti, eval=ha_tab}
+u <- tab[tab$d == 1, ]
+u$rifiuti <- u$dhat0 / u$serie
+knitr::kable(as.data.frame.matrix(xtabs(rifiuti ~ paste0("p=", p) + n, u)), digits = 3,
+             caption = "d = 1: frazione di rifiuti di H0 (atteso con un test corretto: circa 0.05). Righe: p")
+```
+
+**Spiegazione.** La distribuzione di Dickey-Fuller vale per $k = 0$ se gli incrementi $\Delta X_t$ sono **rumore bianco**. Nel
+dataset, se $d = 1$, $\Delta X_t$ è un AR$(p)$ con $p \ge 1$: è autocorrelato **già per $p = 1$**. Con $k = 0$ l'autocorrelazione
+resta nei residui e la dimensione effettiva del test è diversa da quella nominale: è la **distorsione di dimensione**.
+Non è un problema di campione piccolo, quindi non ci si aspetta che sparisca aumentando $n$.
+
+Due controlli in R sostengono l'interpretazione. Si simulano serie con $d = 1$ e incrementi AR(1),
+$\Delta X_t = \phi\,\Delta X_{t-1} + \varepsilon_t$, e si misura il tasso di rifiuto al variare di $\phi$: per $\phi = 0$
+(random walk puro) deve essere circa 5%. Si ripete con $k = 1$, il numero corretto di ritardi per questo caso.
+
+```{r simulazione}
+set.seed(133)
+NSIM <- 1000; NOSS <- 512
+
+tau_k <- function(z, k) {                      # ADF con costante e k ritardi (k = 0 oppure 1)
+  dz <- diff(z); m <- length(dz)
+  if (k == 0) { y <- dz;         X <- cbind(1, z[1:m]) }
+  else        { y <- dz[2:m];    X <- cbind(1, z[2:m], dz[1:(m - 1)]) }
+  f  <- lm.fit(X, y)
+  s2 <- sum(f$residuals^2) / (length(y) - ncol(X))
+  V  <- s2 * chol2inv(qr.R(f$qr))
+  f$coefficients[2] / sqrt(V[2, 2])
+}
+
+sim <- do.call(rbind, lapply(c(-0.6, -0.3, 0, 0.3, 0.6), function(phi) {
+  tt <- replicate(NSIM, {
+    inc <- as.numeric(stats::filter(rnorm(NOSS + 200), phi, method = "recursive"))[-(1:200)]
+    z <- cumsum(inc)
+    c(tau_k(z, 0), tau_k(z, 1))
+  })
+  data.frame(phi = phi, k0 = mean(tt[1, ] < CRIT), k1 = mean(tt[2, ] < CRIT))
+}))
+knitr::kable(sim, digits = 3, row.names = FALSE, col.names = c("phi", "rifiuti con k = 0", "rifiuti con k = 1"),
+             caption = sprintf("Tasso di rifiuto di H0 vera (%d simulazioni, n = %d)", NSIM, NOSS))
+```
+
+**Come leggere la tabella.** L'errore standard di ogni frazione è circa `r sprintf("%.3f", sqrt(0.05 * 0.95 / NSIM))` intorno a 0.05.
+Se la spiegazione è corretta, con $k = 0$ e $\phi = 0$ il tasso è vicino a 0.05, mentre cresce molto quando $\phi$ è negativo;
+con $k = 1$ deve tornare vicino a 0.05 per tutti i $\phi$. Per $\phi$ positivo l'effetto con $k = 0$ è molto più debole e non
+porta a un eccesso di rifiuti. Nel dataset i coefficienti hanno segno sia positivo sia negativo: gli eccessi dovuti a quelli
+negativi non vengono compensati dagli altri, e la frazione media di rifiuti resta ben sopra 0.05.
+
+Questa è una verifica in piccolo: il Monte Carlo sui random walk svolto in C++ è nella sezione 8.
+
+# 8. Monte Carlo sui random walk
+
+Nella sezione 7 il test rifiuta troppo perché gli incrementi sono autocorrelati. Qui il programma C++ `monte_carlo_rw` applica lo
+stesso $\tau_0$ a **random walk puri** ($X_0 = 0$, $X_t = X_{t-1} + \varepsilon_t$): $H_0$ è vera e gli incrementi sono rumore bianco,
+quindi il tasso di rifiuto deve essere circa 5%. Per ogni $n$ si usano 10 000 serie, con seed disgiunti tra lunghezze diverse.
+
+```{r rw-tabella, eval=ha_rw}
+rw <- read.csv(file_rw)
+knitr::kable(rw[, c("n", "M", "nan", "q01", "q05", "q10", "se_q05", "tasso", "se_tasso", "frac_dhat1")],
+             digits = 4, row.names = FALSE,
+             caption = "Quantili di tau0 e tasso di rifiuto a -2.86 sui random walk")
+```
+
+```{r grafico-rw-tasso, eval=ha_rw, fig.width=6, fig.height=4}
+g4 <- ggplot(rw, aes(x = n, y = tasso)) +
+  geom_hline(yintercept = 0.05, linetype = "dashed") +
+  geom_errorbar(aes(ymin = tasso - 2 * se_tasso, ymax = tasso + 2 * se_tasso), width = 0.15) +
+  geom_point() +
+  scale_x_continuous(trans = "log2", breaks = rw$n) +
+  labs(x = "n (scala log2)", y = "tasso di rifiuto (± 2 errori standard)") +
+  theme_minimal()
+ggsave("../grafici/adf_rw_tasso.png", g4, width = 6, height = 4, dpi = 200)
+g4
+```
+
+Il riscontro indipendente dei quantili è dato dai valori di **MacKinnon** per campione finito, calcolati con `urca::qunitroot`
+(costante, statistica $t$, $N = n - 1$ osservazioni). La colonna `z` è la differenza sul quantile al 5% in errori standard.
+
+```{r rw-mackinnon, eval=ha_rw && ha_urca}
+mk <- function(p) sapply(rw$n, function(n)
+  as.numeric(urca::qunitroot(p, N = n - 1, trend = "c", statistic = "t")))
+rw_mk <- data.frame(n = rw$n, q01 = rw$q01, mk01 = mk(0.01), q05 = rw$q05, mk05 = mk(0.05),
+                    q10 = rw$q10, mk10 = mk(0.10))
+rw_mk$z <- (rw_mk$q05 - rw_mk$mk05) / rw$se_q05
+knitr::kable(rw_mk, digits = 3, row.names = FALSE,
+             caption = "Quantili simulati (q) e di MacKinnon (mk)")
+```
+
+```{r grafico-rw-q05, eval=ha_rw, fig.width=6, fig.height=4}
+g5 <- ggplot(rw, aes(x = n, y = q05)) +
+  geom_hline(yintercept = CRIT, linetype = "dashed") +
+  geom_errorbar(aes(ymin = q05 - 2 * se_q05, ymax = q05 + 2 * se_q05), width = 0.15) +
+  geom_point() +
+  scale_x_continuous(trans = "log2", breaks = rw$n) +
+  labs(x = "n (scala log2)", y = "quantile 5% di tau0 (± 2 errori standard)") +
+  theme_minimal()
+if (ha_urca) g5 <- g5 + geom_line(data = rw_mk, aes(y = mk05), colour = "steelblue")   # MacKinnon
+ggsave("../grafici/adf_rw_q05.png", g5, width = 6, height = 4, dpi = 200)
+g5
+```
+
+```{r rw-sintesi, eval=ha_rw, echo=FALSE, results='asis'}
+z_t <- (rw$tasso - 0.05) / rw$se_tasso
+cat(sprintf("Linea tratteggiata: valore nominale (0.05 e $-2.86$)%s. Il tasso va da %.4f a %.4f; lo scostamento massimo da 0.05 è di %.1f errori standard.\n",
+            if (ha_urca) "; linea blu: MacKinnon" else "", min(rw$tasso), max(rw$tasso), max(abs(z_t))))
+```
+
+Con 7 lunghezze uno scostamento poco sopra 2 errori standard non è sorprendente. L'errore standard del tasso è circa 0.002: con $M = 10^4$
+**non si può leggere un andamento al variare di $n$**, per il quale serve un $M$ maggiore (generazione sulla GPU).
+
+
+# 9. Conclusioni
+
+```{r conclusioni, echo=FALSE, results='asis'}
+if (ha_tau && ha_dati) {
+  cat(sprintf("- **Calcolo:** %s (errore relativo massimo %.1e su %d confronti; metodi: %s).\n",
+              if (tutto_ok) "i $\\tau$ del C++ coincidono con quelli di R entro $10^{-9}$, quindi la versione seriale può fare da riferimento"
+              else "ci sono $\\tau$ fuori soglia, da indagare prima di procedere",
+              max(e$errore, na.rm = TRUE), nrow(e), paste(unique(e$metodo), collapse = ", ")))
+  cat(sprintf("- **Regola per $\\hat d$:** %d decisioni diverse tra C++ e R su %d.\n",
+              sum(conf$d_hat != conf$d_hat_r), nrow(conf)))
+} else cat("- **Calcolo:** confronto non eseguito (file mancanti).\n")
+if (ha_tab) cat(sprintf("- **Qualità della stima:** con $d = 0$ è corretta almeno nel %s dei casi; con $d = 1$ tra %s e %s.\n",
+                        q(min(c0)), q(min(c1)), q(max(c1))))
+if (ha_rw) cat(sprintf("- **Random walk puri:** tasso di rifiuto tra %s e %s (nominale 5%%), quantile al 5%% tra %.3f e %.3f.\n",
+                       q(min(rw$tasso)), q(max(rw$tasso)), min(rw$q05), max(rw$q05)))
+```
+
+**Limiti.** Valore critico asintotico $-2.86$ per ogni $n$ (per $n$ piccolo il quantile è leggermente più negativo); $k = 0$;
+il confronto serie per serie riguarda le prime 20 serie di ogni lunghezza.
+
+# 10. Riferimenti
+
+- D. A. Dickey, W. A. Fuller (1979), *Distribution of the estimators for autoregressive time series with a unit root*.
+- J. G. MacKinnon (1996), *Numerical distribution functions for unit root and cointegration tests*.
+- Box, Jenkins, Reinsel, *Time Series Analysis: Forecasting and Control*.
+- S. Giannerini, *Time Series Analysis 1: Fundamentals and Linear Modelling*, slide del corso, Università di Udine.
+
+```{r sessione}
+sessionInfo()
+```

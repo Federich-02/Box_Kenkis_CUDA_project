@@ -1,0 +1,417 @@
+---
+title: "Analisi della generazione delle serie temporali (AR/ARIMA) con OpenMP"
+author: "Marinato Federico"
+date: "2026-11-23"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(ggplot2)
+dir.create("../grafici", showWarnings = FALSE)   #creazione cartella dove mettere i grafici
+```
+
+## 0. A cosa serve questo documento
+
+Questo file R Markdown fa due cose per il progetto di *Programmazione su architetture parallele*:
+
+1. **Parte A, tempi di generazione** (sezioni 1-3): legge i tempi misurati dal programma C/C++ che genera le serie
+   temporali (versione seriale e versione OpenMP con `schedule` static, dynamic e guided), calcola media, deviazione standard,
+   speedup ed efficienza e produce i grafici per la relazione.
+2. **Parte B, controllo statistico del dataset** (sezione 4): verifica che i file binari `.bin` / `.meta` contengano
+   davvero serie AR(p) (con eventuale integrazione d) con i parametri dichiarati, usando le funzioni di R (`ar`, `acf`, `ARMAacf`)
+   come riferimento. Verifica anche che i file prodotti da seriale e OpenMP siano identici.
+
+**Per rigenerare tutto:** mettere nella stessa cartella di questo file i quattro CSV dei tempi, eseguire *Knit*.
+Le cartelle `dataset_serie_generate` (e `dataset_serie_generate_openmp`) servono solo alla parte B: se mancano, quei blocchi vengono saltati.
+
+**Pacchetti richiesti:** `ggplot2` (che richiede anche `scales` e `viridisLite`). Il resto usa solo funzioni di base di R.
+
+**Macchina usata per le misure:** Intel Core i7-10750H (6 core fisici, 12 thread logici con SMT, cache L3 da 12 MiB), eseguito sotto WSL
+(output di `lscpu` nel progetto).
+
+## 1. Lettura dei tempi
+
+Ogni riga dei CSV è **una singola ripetizione** di una misura. Le colonne sono:
+
+| colonna | significato |
+|---|---|
+| `versione` | `seriale` oppure `openmp` |
+| `M` | numero di serie generate in una ripetizione |
+| `n` | lunghezza di ogni serie |
+| `threads` | numero di thread (1 per il seriale) |
+| `schedule` | politica di assegnazione delle iterazioni (`-` per il seriale) |
+| `rep` | indice della ripetizione (0..9) |
+| `tempo_s` | tempo di orologio a muro in secondi (*wall-clock*, tempo reale trascorso e non somma del tempo di CPU dei thread), **solo generazione in memoria** (scrittura su file esclusa) |
+
+La ripetizione `rep = 0` viene **scartata**: è la prima esecuzione, più lenta perché la memoria appena allocata deve ancora
+essere mappata (page fault) e le cache sono fredde. Le altre 9 ripetizioni vengono mediate.
+
+Nei CSV delle versioni parallele la colonna `versione` contiene la stringa `schedule` invece di `openmp`.
+Per non dipendere da questo dettaglio, dopo l'unione dei file tutto ciò che non è `seriale` viene chiamato `openmp`.
+
+```{r lettura}
+static  <- read.csv("../risultati_tempi/tempi_generazione_static.csv")
+seriale <- read.csv("../risultati_tempi/tempi_generazione_seriale.csv")
+guided  <- read.csv("../risultati_tempi/tempi_generazione_guided.csv")
+dynamic <- read.csv("../risultati_tempi/tempi_generazione_dynamic.csv")
+
+d <- rbind(seriale, static, dynamic, guided)
+d$versione <- ifelse(d$versione == "seriale", "seriale", "openmp")   # normalizza l'etichetta (vedi sopra)
+d <- subset(d, rep > 0)           # scarto della ripetizione a freddo
+head(d)
+
+# controllo di coerenza: quante ripetizioni per ogni combinazione? (atteso: 9 per ogni riga)
+table(d$versione, d$schedule)
+unique(table(d$versione, d$n, d$threads, d$schedule))
+```
+
+## 2. Aggregazione: media, deviazione standard, speedup, efficienza
+
+Per ogni combinazione (`versione`, `n`, `threads`, `schedule`) si calcolano media e deviazione standard dei tempi.
+Poi:
+
+- **speedup** = tempo medio del seriale / tempo medio OpenMP, **a parità di n** (la baseline cambia con n);
+- **efficienza** = speedup / numero di thread (1 = scalabilità ideale).
+
+Il seriale ha speedup ed efficienza pari a 1 per definizione.
+
+```{r aggregazione}
+agg <- aggregate(tempo_s ~ versione + n + threads + schedule, d,
+                 function(x) c(media = mean(x), sd = sd(x)))
+agg <- do.call(data.frame, agg)
+
+base <- subset(agg, versione == "seriale", select = c(n, tempo_s.media))
+names(base)[2] <- "t_seriale"
+agg <- merge(agg, base, by = "n")
+agg$speedup    <- agg$t_seriale / agg$tempo_s.media     # stesso n!
+agg$efficienza <- agg$speedup / agg$threads
+
+# ; come separatore e , come decimale: si apre correttamente in Excel in italiano
+write.csv2(agg, "../risultati_tempi/tempi_aggregati.csv", row.names = FALSE)
+```
+
+Tabella riassuntiva (solo `schedule = static`, più il seriale):
+
+```{r tabella}
+tab <- subset(agg, schedule %in% c("static", "-"),
+              select = c(versione, n, threads, tempo_s.media, tempo_s.sd, speedup, efficienza))
+tab <- tab[order(tab$n, tab$threads), ]
+knitr::kable(tab, digits = 3, row.names = FALSE,
+             col.names = c("versione", "n", "thread", "tempo medio (s)", "dev. std (s)", "speedup", "efficienza"))
+```
+
+**Cosa si legge nella tabella.** Con 1 thread OpenMP e seriale coincidono entro il rumore (rapporto tra 0.97 e 1.13): l'overhead del
+runtime OpenMP è trascurabile. La baseline seriale è però la misura più variabile (deviazione standard fino a circa 0.23 s per
+n = 8192, cioè il 13% del tempo medio; circa 0.016 s per n = 128), quindi gli speedup hanno un'incertezza di alcuni punti percentuali
+che si eredita dal denominatore. Per questo valori leggermente superiori al limite teorico (ad esempio 2.28 con 2 thread per n = 128)
+non vanno interpretati come super-scalabilità.
+
+## 3. Grafici
+
+```{r dati-grafici}
+agg <- read.csv2("../risultati_tempi/tempi_aggregati.csv")
+omp <- subset(agg, versione == "openmp")
+ser <- subset(agg, versione == "seriale")
+```
+
+### 3.1 Speedup in funzione dei thread
+
+Una linea per ogni lunghezza n (schedule static). La diagonale tratteggiata è lo speedup ideale; la linea grigia a 1
+è il seriale (nessun guadagno). La linea verticale punteggiata a 6 thread indica il numero di core fisici della CPU: oltre quel valore
+i thread aggiuntivi condividono i core (SMT). Dove la curva si stacca dalla diagonale si legge il limite di scalabilità.
+
+```{r speedup}
+st <- subset(omp, schedule == "static")
+g1 <- ggplot(st, aes(x = threads, y = speedup, colour = factor(n), group = n)) +
+  geom_hline(yintercept = 1, colour = "grey50", linetype = "dotted") +      # seriale
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +             # speedup ideale
+  geom_vline(xintercept = 6, colour = "grey50", linetype = "dotted") +     # core fisici
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = c(1, 2, 4, 6, 8, 12)) +
+  scale_colour_viridis_d() +
+  labs(x = "Thread", y = "Speedup rispetto al seriale", colour = "n") +
+  theme_minimal()
+ggsave("../grafici/speedup.png", g1, width = 7, height = 4.5, dpi = 200)
+g1
+```
+
+**Risultato.** Fino a 2 thread la scalabilità è quasi ideale (efficienza circa 0.9-1.0). Con 4 thread lo speedup è tra 2.8 e 4.0 e
+**con 6 thread non migliora rispetto a 4** per n ≤ 2048 (3.0-4.0 contro 3.1-4.0); solo per n grande (4096, 8192) si vede un guadagno
+(3.6-3.7). Con 8 thread sale a 3.8-4.6 e con 12 thread a 4.5-5.7, valore massimo ottenuto (efficienza circa 0.4-0.5).
+La curva quindi **si appiattisce tra 4 e 6 thread e poi riprende a salire** usando i thread SMT.
+
+Non è il comportamento che ci si aspetterebbe con 6 core fisici (crescita quasi lineare fino a 6). Le cause non sono state
+verificate: le spiegazioni plausibili sono (da testare, non risultati):
+
+- la frequenza della CPU scende quando molti core sono attivi (turbo a tutti i core inferiore al turbo a un core, tipico dei portatili);
+- senza *pinning* il sistema (Windows con WSL) può assegnare due thread allo stesso core fisico mentre altri core restano liberi;
+- ogni chiamata a `generazione_serie` esegue una `malloc`/`free` del buffer di lavoro, e l'allocatore può diventare un punto di contesa tra thread;
+- la ricorrenza AR ha dipendenze tra istruzioni successive, quindi un secondo thread sullo stesso core riempie i tempi morti: spiegherebbe
+  perché passare da 6 a 12 thread aiuta.
+
+Verifiche possibili: lanciare con `OMP_PLACES=cores OMP_PROC_BIND=close` (o `spread`) e con un buffer di lavoro allocato una volta
+per thread invece che per serie.
+
+### 3.2 Confronto tra le politiche di schedule (con il seriale come riferimento)
+
+Una faccetta per ogni n, barre raggruppate per numero di thread, colore = schedule, barre d'errore = ± una deviazione
+standard. La **linea rossa tratteggiata è il tempo del seriale** per quello stesso n: le barre devono stare sotto.
+Se le tre politiche hanno altezze simili, il carico per iterazione è regolare e `static` (il meno costoso) è sufficiente.
+
+```{r schedule}
+g2 <- ggplot(omp, aes(x = factor(threads), y = tempo_s.media, fill = schedule)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_errorbar(aes(ymin = tempo_s.media - tempo_s.sd, ymax = tempo_s.media + tempo_s.sd),
+                position = position_dodge(width = 0.8), width = 0.2) +
+  geom_hline(data = ser, aes(yintercept = tempo_s.media, linetype = "seriale"), colour = "red") +
+  scale_linetype_manual(values = "dashed", name = NULL) +
+  facet_wrap(~ n, scales = "free_y") +
+  scale_fill_brewer(palette = "Set2") +
+  labs(x = "Thread", y = "Tempo medio (s)", fill = "schedule") +
+  theme_minimal()
+ggsave("../grafici/schedule.png", g2, width = 9, height = 6, dpi = 200)
+g2
+```
+
+**Risultato** (dal grafico, da controllare sulle barre d'errore). Le tre politiche (`static`, `dynamic`, `guided`) danno tempi simili per
+ogni combinazione di n e numero di thread, e stanno sotto il tempo del seriale a partire da 2 thread. Il carico per serie è dunque abbastanza regolare
+(le classi (p, d) sono intercalate con `indice mod 10`) e la politica più semplice, `static`, è sufficiente.
+
+### 3.3 Scalabilità rispetto alla lunghezza n
+
+Tempo in funzione di n (assi logaritmici), una linea per ogni numero di thread, più la linea del seriale. Il costo di una
+serie è circa proporzionale a n + 500 (500 = campioni di burn-in), quindi le linee sono quasi rette parallele:
+la distanza verticale tra la linea del seriale e quella di T thread è lo speedup.
+
+```{r tempo-n}
+st$serie <- paste(st$threads, "thread")
+ser2 <- ser
+ser2$serie <- "seriale"
+tutti <- rbind(st[, c("n", "tempo_s.media", "serie")], ser2[, c("n", "tempo_s.media", "serie")])
+tutti$serie <- factor(tutti$serie,
+                      levels = c("seriale", paste(sort(unique(st$threads)), "thread")))  # include 6 e 12
+
+g3 <- ggplot(tutti, aes(x = n, y = tempo_s.media, colour = serie, group = serie)) +
+  geom_line() + geom_point() +
+  scale_x_log10(breaks = sort(unique(tutti$n))) +
+  scale_y_log10() +
+  scale_colour_viridis_d(option = "D") +
+  labs(x = "Lunghezza della serie n (scala log)", y = "Tempo medio (s, scala log)", colour = NULL) +
+  theme_minimal()
+ggsave("../grafici/tempo_vs_n.png", g3, width = 7, height = 4.5, dpi = 200)
+g3
+```
+
+**Risultato.** Per ogni numero di thread il tempo cresce circa linearmente con n (rette quasi parallele in scala log-log): da n = 128 a
+n = 8192 (64 volte più lunga, circa 14 volte più campioni se si conta il burn-in) il tempo seriale passa da circa 0.14 s a 1.8 s (circa 13 volte). Le curve a 6 e a 4 thread
+quasi si sovrappongono, coerentemente con quanto visto in 3.1.
+
+**Nota per la relazione:** la CPU ha 6 core fisici e 12 thread logici (`lscpu`). Lo speedup massimo osservato (circa 5.7 a 12 thread)
+è inferiore al numero di thread e l'efficienza cala sotto 0.5 con 12 thread, come atteso quando si usano thread SMT.
+Il plateau tra 4 e 6 thread è invece un risultato inatteso, con cause ancora da verificare (elenco in 3.1).
+
+## 4. Controllo statistico del dataset generato
+
+Obiettivo: essere sicuri che le serie nei file siano quelle che il generatore dichiara. È il controllo di correttezza
+della generazione, prima di usare il dataset per i test sull'analisi (ADF, ACF, Durbin-Levinson).
+
+**Formato dei file** (little-endian):
+
+- `ar_M{M}_n{n}.bin`: intestazione di 32 byte (magic `ARSERIE`, versione, M, n, byte per elemento, seed come uint64), poi `M·n` numeri
+  `double` in layout `[serie][t]` (una riga per serie). Il *magic* (`ARSERIE` più il terminatore `\0`, 8 byte) è una sequenza fissa
+  all'inizio del file che identifica il formato, come `%PDF` per i PDF: il lettore la controlla e rifiuta file di altro tipo.
+- `ar_M{M}_n{n}.meta`: `M` record da 48 byte: `p` (int32), `d` (int32), `phi[5]` (double, zeri oltre p).
+
+Le serie con `d = 0` sono processi AR(p) stazionari; con `d = 1` sono la somma cumulata di un AR(p), quindi **la differenza
+prima `diff(x)` deve tornare un AR(p)**. La classe di una serie è `indice mod 10`: `p = classe/2 + 1`, `d = classe mod 2`
+(ogni coppia (p, d) deve comparire M/10 volte).
+
+```{r parametri-dataset}
+dir_dataset <- "../dataset_serie_generate"   # file prodotti dalla versione seriale
+dir_omp     <- "../dataset_serie_generate_openmp"  # file prodotti dalla versione OpenMP (cartella da creare)
+M_file      <- 10000
+n_test      <- 1024                       # lunghezza usata per i controlli statistici
+nser        <- 1000                       # quante serie leggere (il file è serie-major: bastano le prime)
+f_bin  <- file.path(dir_dataset, sprintf("ar_M%d_n%d.bin",  M_file, n_test))
+f_meta <- file.path(dir_dataset, sprintf("ar_M%d_n%d.meta", M_file, n_test))
+dataset_disponibile <- file.exists(f_bin) && file.exists(f_meta)
+dataset_disponibile
+```
+
+**Risultato.** `TRUE`: i due file (`.bin` e `.meta`) per M = 10000 e n = 1024 sono presenti e i controlli successivi vengono eseguiti.
+I controlli statistici usano solo n = 1024 e le prime 1000 serie (100 per ciascuna delle 10 classi).
+
+Funzioni di lettura dei due formati binari:
+
+```{r funzioni-lettura, eval=dataset_disponibile}
+leggi_header <- function(f) {
+  con <- file(f, "rb"); on.exit(close(con))
+  magic <- rawToChar(readBin(con, "raw", 8)[1:7])         # 7 caratteri + '\0'
+  campi <- readBin(con, "integer", 4, size = 4, endian = "little")
+  seed  <- sum(as.integer(readBin(con, "raw", 8)) * 256^(0:7))
+  list(magic = magic, version = campi[1], M = campi[2], n = campi[3], bytes = campi[4], seed = seed)
+}
+
+leggi_serie <- function(f, nser) {           # prime nser serie, come matrice nser x n
+  h <- leggi_header(f)
+  con <- file(f, "rb"); on.exit(close(con))
+  readBin(con, "raw", 32)                    # salta l'intestazione
+  v <- readBin(con, "double", n = nser * h$n, endian = "little")
+  matrix(v, nrow = nser, ncol = h$n, byrow = TRUE)
+}
+
+leggi_meta <- function(f) {                  # record da 48 byte: p, d (int32), phi[5] (double)
+  sz <- file.size(f); M <- sz / 48
+  con <- file(f, "rb"); r <- readBin(con, "raw", sz); close(con)
+  r <- matrix(r, nrow = 48)
+  list(p = readBin(as.vector(r[1:4, ]), "integer", n = M, size = 4, endian = "little"),
+       d = readBin(as.vector(r[5:8, ]), "integer", n = M, size = 4, endian = "little"),
+       phi = matrix(readBin(as.vector(r[9:48, ]), "double", n = M * 5, size = 8, endian = "little"),
+                    ncol = 5, byrow = TRUE))
+}
+```
+
+**Risultato.** Il blocco non produce output: definisce solo le tre funzioni usate nei controlli seguenti.
+
+### 4.1 Dimensioni dei file e intestazione
+
+Dimensione attesa: `32 + M·n·8` byte per il `.bin` e `M·48` byte per il `.meta`.
+
+```{r controllo-dimensioni, eval=dataset_disponibile}
+h <- leggi_header(f_bin)
+str(h)
+c(atteso_bin  = 32 + h$M * h$n * 8, trovato_bin  = file.size(f_bin),
+  atteso_meta = h$M * 48,           trovato_meta = file.size(f_meta))
+```
+
+**Risultato.** L'intestazione è corretta (magic `ARSERIE`, versione 1, M = 10000, n = 1024, 8 byte per valore, seed 133) e le
+dimensioni coincidono con quelle attese: 81 920 032 byte per il `.bin` e 480 000 byte per il `.meta`. Il file è stato quindi scritto per intero,
+senza padding inatteso nelle struct.
+
+### 4.2 Distribuzione delle classi e stazionarietà dei parametri
+
+Ogni coppia (p, d) deve avere M/10 serie. Per `d = 0` il generatore scarta i coefficienti con somma maggiore di 0.9
+(quasi radice unitaria): lo si verifica sulla somma dei phi. In più si controlla che **tutte le radici del polinomio AR
+(1 − φ₁z − … − φₚzᵖ) siano fuori dal cerchio unitario**, cioè che il processo sia stazionario.
+
+```{r controllo-meta, eval=dataset_disponibile}
+meta <- leggi_meta(f_meta)
+table(p = meta$p, d = meta$d)
+
+somma_phi <- rowSums(meta$phi)
+max(somma_phi[meta$d == 0])               # atteso: <= 0.9
+
+stazionario <- sapply(seq_along(meta$p), function(i)
+  all(Mod(polyroot(c(1, -meta$phi[i, seq_len(meta$p[i])]))) > 1))
+all(stazionario)                          # atteso: TRUE
+```
+
+**Risultato.** Le 10 classi sono perfettamente bilanciate (1000 serie per ogni coppia (p, d)). Il massimo della somma dei φ per le serie
+con d = 0 è 0.8999, appena sotto la soglia 0.9: il rigetto del generatore funziona. Tutte le 10 000 serie sono stazionarie
+(`TRUE`): le PACF estratte in (−1, 1) e la ricorsione di Durbin-Levinson producono coefficienti validi.
+
+### 4.3 Le serie si comportano come AR(p) con i parametri dichiarati?
+
+Su un campione delle prime `nser` serie (equamente distribuite nelle classi) si stima un AR con Yule-Walker
+(`ar(..., method = "yule-walker", order.max = 10)`), scegliendo l'ordine con l'AIC. Per le serie con `d = 1` si applica
+la stima a `diff(x)`. Si confrontano ordine scelto e coefficienti con quelli veri del `.meta`.
+
+Attese: con n = 1024 gli errori sui coefficienti sono dell'ordine di `1/sqrt(n)` ≈ 0.03; l'AIC può **sovrastimare** p qualche
+volta (è un comportamento noto, non un errore del generatore).
+
+```{r controllo-ar, eval=dataset_disponibile}
+X <- leggi_serie(f_bin, nser)
+
+valuta <- function(i) {
+  x <- if (meta$d[i] == 1) diff(X[i, ]) else X[i, ]
+  p <- meta$p[i]
+  fit <- ar(x, method = "yule-walker", order.max = 10, aic = TRUE)
+  stim <- c(fit$ar, rep(0, 10))[seq_len(p)]          # coefficienti mancanti = 0
+  data.frame(i = i, p_vero = p, d = meta$d[i], p_aic = fit$order,
+             err_max = max(abs(stim - meta$phi[i, seq_len(p)])))
+}
+res <- do.call(rbind, lapply(seq_len(nser), valuta))
+
+# ordine scelto (righe) contro ordine vero (colonne)
+table(p_aic = res$p_aic, p_vero = res$p_vero)
+# frazione di serie per cui l'AIC ritrova esattamente p, e errore medio dei coefficienti
+aggregate(cbind(ritrovato = p_aic == p_vero, err_max) ~ p_vero + d, res, mean)
+```
+
+**Risultato.** Le serie si comportano come AR(p) con i parametri dichiarati, sia per d = 0 sia per d = 1 (dopo `diff`).
+
+- **Nessuna sottostima:** nella tabella dell'ordine scelto contro l'ordine vero non compare nessuna serie sotto la diagonale. È la
+  conseguenza voluta del vincolo 0.3 ≤ |φ_pp| ≤ 0.7: l'ultimo coefficiente è sempre abbastanza grande da essere riconosciuto con n = 1024.
+- **Ordine ritrovato:** con l'AIC l'ordine esatto è ritrovato nel 65-84% dei casi; negli altri l'AIC **sovrastima** p, come è noto che faccia.
+  Il confronto con il BIC, che penalizza di più i parametri, è l'esperimento del progetto.
+- **Coefficienti:** `err_max` è, per ogni serie, l'errore massimo tra i coefficienti stimati e quelli veri, mediato sulle serie della classe.
+  Vale 0.02-0.05 e cresce con p, come atteso (è il massimo su più coefficienti, quindi supera il solo `1/sqrt(n)` ≈ 0.03).
+- Le classi con d = 0 e d = 1 hanno prestazioni simili, a conferma che l'integrazione è implementata correttamente.
+
+### 4.4 ACF empirica contro ACF teorica
+
+Per una serie con `d = 0` si confronta l'autocorrelazione campionaria con quella teorica del processo AR con i
+coefficienti veri (`ARMAacf`). I punti (empirica) devono stare vicini alla linea (teorica), entro la banda ±1.96/√n.
+
+```{r controllo-acf, eval=dataset_disponibile}
+i <- which(meta$d[1:nser] == 0 & meta$p[1:nser] == 3)[1]       # una serie AR(3), d = 0
+phi_vero <- meta$phi[i, 1:meta$p[i]]
+emp <- acf(X[i, ], lag.max = 20, plot = FALSE)$acf[-1]
+teo <- ARMAacf(ar = phi_vero, lag.max = 20)[-1]
+plot(1:20, emp, pch = 19, xlab = "lag", ylab = "autocorrelazione",
+     main = sprintf("Serie %d: AR(3), n = %d", i, ncol(X)))
+lines(1:20, teo, col = "red")
+abline(h = c(-1, 1) * 1.96 / sqrt(ncol(X)), lty = 3)
+legend("topright", c("empirica", "teorica", "banda 95%"), pch = c(19, NA, NA),
+       lty = c(NA, 1, 3), col = c("black", "red", "black"), bty = "n")
+max(abs(emp - teo))
+```
+
+**Risultato.** Per la serie AR(3) esaminata lo scarto massimo tra ACF empirica e teorica sui primi 20 lag è 0.093. Con n = 1024 le
+autocorrelazioni campionarie di un processo AR fortemente correlato hanno un errore standard maggiore di quello del rumore bianco (a cui si
+riferisce la banda ±0.061), quindi uno scarto di questo ordine è compatibile con la sola variabilità campionaria. Il confronto su una
+sola serie è però una prova debole: la verifica più solida è quella su 1000 serie del punto 4.3.
+
+### 4.5 I file di seriale e OpenMP sono identici?
+
+Ogni serie dipende solo dal suo indice (seed = `seed_base + indice`), quindi il file prodotto con qualunque numero di
+thread deve coincidere **bit a bit** con quello seriale. Il confronto si può fare **da terminale, senza R** (`cmp` non stampa nulla se i
+file sono identici); il ciclo seguente lo esegue su tutti i file e stampa `ok` per ciascuno:
+
+```bash
+for f in dataset_serie_generate/*; do
+  cmp "$f" "dataset_serie_generate_openmp/$(basename "$f")" && echo "ok  $f"
+done
+```
+
+**Risultato.** Il confronto con `cmp` su **tutti** i file `.bin` e `.meta` (7 lunghezze n, 14 file) ha dato esito positivo: i file della
+versione OpenMP sono identici bit a bit a quelli della versione seriale. La generazione è quindi indipendente dal numero di thread e dalla
+distribuzione delle iterazioni.I file della versione OpenMP sono stati generati con 8 thread.
+
+Lo stesso controllo da R, su tutti i file (confronto delle somme MD5; confronta sia i `.bin` sia i `.meta`):
+
+```{r controllo-omp, eval=dir.exists(dir_omp) && dir.exists(dir_dataset)}
+lunghezze <- c(128, 256, 512, 1024, 2048, 4096, 8192)
+for (estensione in c("bin", "meta")) {
+  nomi <- sprintf("ar_M%d_n%d.%s", M_file, lunghezze, estensione)
+  a <- file.path(dir_dataset, nomi); b <- file.path(dir_omp, nomi)
+  esiste <- file.exists(a) & file.exists(b)
+  uguali <- unname(tools::md5sum(a[esiste]) == tools::md5sum(b[esiste]))
+  print(data.frame(file = nomi[esiste], identici = uguali))
+}
+```
+
+**Risultato.** Il blocco viene eseguito solo se entrambe le cartelle sono presenti. Nel PC dove è stato fatto il Knit erano presenti solo i
+file con n = 1024, quindi l'output riguarda soltanto quella coppia; il confronto completo è quello fatto con `cmp` sopra.
+
+## 5. Note e punti da ricordare
+
+- I tempi misurano **solo la generazione in memoria**: la scrittura dei file è esclusa perché dominerebbe il tempo totale (e non è parallela).
+- Il tempo di un'iterazione cresce con n + 500, perché ogni serie genera 500 campioni di burn-in in più.
+- Per limitare il tempo di calcolo i controlli statistici leggono solo le prime `nser` serie: il file è in layout `[serie][t]`, quindi un prefisso è già un campione bilanciato delle 10 classi.
+- Se si cambia la ricetta del generatore (ordine delle chiamate al generatore casuale) occorre rigenerare i file e incrementare il campo `version` dell'intestazione.
+- Lo speedup con thread tra 4 e 6 si appiattisce (sezione 3.1): le cause proposte (frequenza, assegnazione dei thread ai core, `malloc` per serie, SMT) sono ipotesi non ancora verificate.

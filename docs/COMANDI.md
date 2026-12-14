@@ -8,7 +8,7 @@ per compilare tutto, generare il dataset, lanciare ogni versione e rigenerare i 
 
 | | usato nel progetto | note |
 |---|---|---|
-| sistema | Ubuntu 22.04 in WSL2 (Windows 11) | va bene qualsiasi Linux |
+| sistema | Ubuntu 22.04 in WSL2 (Windows 11) | va bene qualsiasi Linux; su Windows senza WSL non compila (`clock_gettime` e `CLOCK_MONOTONIC` sono POSIX, non esistono con MSVC) |
 | compilatore C++ | `g++` con OpenMP (`-fopenmp`) | C++17 |
 | CUDA | Toolkit 12.6 (`nvcc`) | |
 | GPU | GTX 1650, compute capability 7.5 | con un'altra GPU cambiare `-arch=sm_75` nella variabile `NVCC_BASE` del `Makefile` (servono `atomicAdd` su double e `__match_any_sync`: cc ≥ 7.0) |
